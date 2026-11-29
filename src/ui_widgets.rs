@@ -9,13 +9,14 @@ use gpui::{
     ExternalPaths, MouseButton, MouseDownEvent, prelude::*, px, rgb, rgba, SharedString, Window,
 };
 
+use crate::i18n;
 use crate::app::Folio;
 use crate::fs_listing::cached_is_dir;
 use crate::keymap::char_byte;
 use crate::macos::{icon_element, icon_element_sized, sidebar_icon};
 use crate::model::{
     BookmarkDrag, Column, ColumnWidths, display_path, format_date, format_size, ICON_W,
-    kind_label, path_label, RENAME_ERR_COLOR, ROW_H, SidebarTarget, SortKey, TabDragPreview,
+    kind_display_label, path_label, RENAME_ERR_COLOR, ROW_H, SidebarTarget, SortKey, TabDragPreview,
     TITLEBAR_H, TooltipView,
 };
 use crate::theme::{menu_style, Theme, theme};
@@ -154,7 +155,7 @@ pub(crate) fn push_volume_nav(
         .text_color(rgb(t.text_dim))
         .hover(|s| s.bg(rgb(t.selected)).text_color(rgb(t.text)))
         .child("\u{23cf}")
-        .tooltip(tip(format!("Eject \u{201c}{label}\u{201d}")))
+        .tooltip(tip(i18n::fmt_eject(&label)))
         // Keep the row's own click (navigate) from firing underneath.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -311,6 +312,7 @@ pub(crate) fn push_divider(items: &mut Vec<AnyElement>) {
 pub(crate) fn nav_arrow(
     id: impl Into<ElementId>,
     glyph: &'static str,
+    tooltip: &'static str,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -325,7 +327,8 @@ pub(crate) fn nav_arrow(
         .justify_center()
         .rounded_md()
         .text_color(if enabled { rgb(t.text) } else { rgb(t.text_dim) })
-        .child(glyph);
+        .child(glyph)
+        .tooltip(tip(tooltip));
     if enabled {
         base.cursor_pointer()
             .hover(|s| s.bg(rgb(t.hover)))
@@ -362,7 +365,7 @@ pub(crate) fn breadcrumb_seg(
         .text_color(if active { rgb(t.text) } else { rgb(t.text_dim) })
         .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
         .child(label)
-        .when(is_current, |d| d.tooltip(tip("Actions for this folder…")))
+        .when(is_current, |d| d.tooltip(tip(i18n::s().folder_actions)))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             if is_current {
                 this.open_palette_for_path(pane, full.clone(), window, cx);
@@ -567,7 +570,7 @@ pub(crate) fn file_row(
     on_hover_row: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let t = theme();
-    let kind = kind_label(name, is_dir);
+    let kind = kind_display_label(name, is_dir);
     let name_color = if is_dir { t.accent } else { t.text };
     let meta_color = rgb(t.text_muted);
     // The name element: an editable field while renaming, else the label.
@@ -867,7 +870,6 @@ pub(crate) fn column_row(
 /// A section header row in a grouped List view: "Kind  ·  N items".
 pub(crate) fn group_header_row(label: &str, count: usize, widths: ColumnWidths) -> impl IntoElement {
     let _ = widths;
-    let noun = if count == 1 { "item" } else { "items" };
     div()
         .flex()
         .items_center()
@@ -879,7 +881,7 @@ pub(crate) fn group_header_row(label: &str, count: usize, widths: ColumnWidths) 
         .bg(Theme::alpha(theme().border, 0x55))
         .text_xs()
         .child(div().text_color(rgb(theme().text)).child(label.to_string()))
-        .child(div().text_color(rgb(theme().text_dim)).child(format!("{count} {noun}")))
+        .child(div().text_color(rgb(theme().text_dim)).child(i18n::fmt_items(count)))
 }
 
 thread_local! {

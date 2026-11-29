@@ -11,6 +11,7 @@ use gpui::{
     prelude::*, px, relative, rgb, Window,
 };
 
+use crate::i18n;
 use crate::fs_listing::{
     clear_column_cache, dir_total_size, folder_size_lookup, FOLDER_SIZE_PENDING,
     folder_size_store,
@@ -28,7 +29,7 @@ use crate::macos::{
     pasteboard_file_paths, removebg_path, run_with_deadline,
 };
 use crate::model::{
-    BatchMode, BatchRename, CloudSync, format_size, group_digits, InfoPanel, items_label,
+    BatchMode, BatchRename, CloudSync, format_size, group_digits, InfoPanel,
     mode_string, path_label, Rename, RENAME_ERR_COLOR, ViewMode,
 };
 use crate::prefs::prefs;
@@ -46,7 +47,7 @@ impl Folio {
             self.new_remote_item(pane, true, cx);
             return;
         }
-        let path = unique_child(&self.tab(pane).current_dir, "untitled folder");
+        let path = unique_child(&self.tab(pane).current_dir, i18n::s().untitled_folder);
         if fs::create_dir(&path).is_ok() {
             self.push_undo(UndoOp::Created(vec![path.clone()]));
             self.refresh_pane(pane, cx);
@@ -59,7 +60,7 @@ impl Folio {
             self.new_remote_item(pane, false, cx);
             return;
         }
-        let path = unique_child(&self.tab(pane).current_dir, "untitled file");
+        let path = unique_child(&self.tab(pane).current_dir, i18n::s().untitled_file);
         if fs::File::create(&path).is_ok() {
             self.push_undo(UndoOp::Created(vec![path.clone()]));
             self.refresh_pane(pane, cx);
@@ -133,7 +134,7 @@ impl Folio {
                     failed += usize::from(r.is_err());
                 }
                 if failed > 0 {
-                    self.remote_error = Some(format!("Couldn't delete {}", items_label(failed)));
+                    self.remote_error = Some(i18n::fmt_delete_failed(failed));
                 }
                 self.refresh_pane(pane, cx);
             } else {
@@ -188,7 +189,7 @@ impl Folio {
         if pairs.is_empty() {
             return;
         }
-        let label = format!("Moving {} to {}", items_label(pairs.len()), path_label(&dest_dir));
+        let label = i18n::fmt_transfer_label(true, pairs.len(), &path_label(&dest_dir));
         self.start_transfer(pairs, TransferKind::Move, ConflictPolicy::Skip, label, Record::Fresh, cx);
     }
 
@@ -208,7 +209,7 @@ impl Folio {
         if pairs.is_empty() {
             return;
         }
-        let label = format!("Copying {} to {}", items_label(pairs.len()), path_label(&dest_dir));
+        let label = i18n::fmt_transfer_label(false, pairs.len(), &path_label(&dest_dir));
         self.start_transfer(pairs, TransferKind::Copy, ConflictPolicy::KeepBoth, label, Record::Fresh, cx);
     }
 
@@ -265,8 +266,8 @@ impl Folio {
                     match record {
                         Record::Fresh => {
                             let label = match kind {
-                                TransferKind::Copy => format!("Copy of {}", items_label(n)),
-                                TransferKind::Move => format!("Move of {}", items_label(n)),
+                                TransferKind::Copy => i18n::fmt_copy_of(n),
+                                TransferKind::Move => i18n::fmt_move_of(n),
                             };
                             this.push_entry(UndoEntry { label, op }, true);
                         }
@@ -335,9 +336,9 @@ impl Folio {
         let ip = self.info_panel.as_ref().expect("only when open");
         let name = path_label(&ip.path);
         let size = match ip.total {
-            Some((bytes, _)) if !ip.is_dir => format!("{} ({} bytes)", format_size(false, bytes), group_digits(bytes)),
-            Some((bytes, items)) => format!("{} on disk · {}", format_size(false, bytes), items_label(items as usize)),
-            None => "Calculating…".to_string(),
+            Some((bytes, _)) if !ip.is_dir => i18n::fmt_exact_size(&format_size(false, bytes), &group_digits(bytes)),
+            Some((bytes, items)) => i18n::fmt_size_on_disk(&format_size(false, bytes), items as usize),
+            None => i18n::s().calculating.to_string(),
         };
         let row = |label: &str, value: String| {
             div()
@@ -351,24 +352,24 @@ impl Folio {
             .flex_col()
             .gap_1p5()
             .text_xs()
-            .child(row("Kind", ip.info.kind.clone()))
-            .child(row("Size", size))
-            .child(row("Where", ip.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()))
-            .child(row("Created", ip.info.created.clone()))
-            .child(row("Modified", ip.info.modified.clone()))
-            .child(row("Last opened", ip.info.accessed.clone()));
+            .child(row(i18n::s().kind, ip.info.kind(&ip.path)))
+            .child(row(i18n::s().size, size))
+            .child(row(i18n::s().where_label, ip.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()))
+            .child(row(i18n::s().created, ip.info.created()))
+            .child(row(i18n::s().modified, ip.info.modified()))
+            .child(row(i18n::s().last_opened, ip.info.accessed()));
         if let Some(d) = &ip.info.dimensions {
-            rows = rows.child(row("Dimensions", d.clone()));
+            rows = rows.child(row(i18n::s().dimensions, d.clone()));
         }
-        if let Some(c) = &ip.info.color {
-            rows = rows.child(row("Color", c.clone()));
+        if let Some(c) = ip.info.color() {
+            rows = rows.child(row(i18n::s().color_space, c.to_owned()));
         }
-        if let Some(sig) = &ip.info.signed {
-            rows = rows.child(row("Signed", sig.clone()));
+        if let Some(sig) = ip.info.signature() {
+            rows = rows.child(row(i18n::s().signature, sig.to_owned()));
         }
         rows = rows
-            .child(row("Owner", if ip.owner.is_empty() { "…".into() } else { ip.owner.clone() }))
-            .child(row("Permissions", ip.perms.clone()));
+            .child(row(i18n::s().owner, if ip.owner.is_empty() { "…".into() } else { ip.owner.clone() }))
+            .child(row(i18n::s().permissions, ip.perms.clone()));
 
         let button = |id: &'static str, label: &'static str| {
             div()
@@ -416,14 +417,14 @@ impl Folio {
                         .flex()
                         .justify_end()
                         .gap_2()
-                        .child(button("info-copy", "Copy Path").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .child(button("info-copy", i18n::s().copy_path).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_path.to_string_lossy().into_owned()));
-                            this.set_notice("Path copied".into(), cx);
+                            this.set_notice(i18n::s().path_copied.into(), cx);
                         })))
-                        .child(button("info-reveal", "Reveal in Finder").on_click(move |_, _, _| {
+                        .child(button("info-reveal", i18n::s().reveal_in_finder).on_click(move |_, _, _| {
                             let _ = Command::new("open").arg("-R").arg(&reveal).spawn();
                         }))
-                        .child(button("info-close", "Done").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(button("info-close", i18n::s().done).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.info_panel = None;
                             cx.notify();
                         }))),
@@ -527,7 +528,7 @@ impl Folio {
             }
             let n = done.len();
             self.push_undo(UndoOp::Renamed(done));
-            self.set_notice(format!("Renamed {}", items_label(n)), cx);
+            self.set_notice(i18n::fmt_renamed(n), cx);
         }
         self.refresh_pane(pane, cx);
     }
@@ -538,7 +539,7 @@ impl Folio {
         let plan = br.plan();
         let blocked = plan.iter().any(|(_, _, p)| p.is_some());
 
-        let mode_tab = |mode: BatchMode, label: &'static str| {
+        let mode_tab = |mode: BatchMode| {
             let on = br.mode == mode;
             div()
                 .id(("batch-mode", mode as usize))
@@ -550,7 +551,7 @@ impl Folio {
                 .text_color(rgb(if on { t.text } else { t.text_dim }))
                 .when(on, |s| s.bg(rgb(t.selected)))
                 .hover(|s| s.text_color(rgb(t.text)))
-                .child(label)
+                .child(mode.label())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(br) = this.batch_rename.as_mut() {
                         br.mode = mode;
@@ -596,27 +597,27 @@ impl Folio {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(field(0, "Find", &br.a))
-                .child(field(1, "Replace with", &br.b)),
+                .child(field(0, i18n::s().find, &br.a))
+                .child(field(1, i18n::s().replace_with, &br.b)),
             BatchMode::Add => {
                 let after = br.after;
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(field(0, "Text", &br.a))
+                    .child(field(0, i18n::s().text, &br.a))
                     .child(
                         div()
                             .id("batch-where")
                             .flex()
                             .gap_3()
                             .text_xs()
-                            .child(div().flex_none().w(px(80.0)).text_color(rgb(t.text_dim)).child("Where"))
+                            .child(div().flex_none().w(px(80.0)).text_color(rgb(t.text_dim)).child(i18n::s().where_label))
                             .child(
                                 div()
                                     .cursor_pointer()
                                     .text_color(rgb(t.accent))
-                                    .child(if after { "after name ▾" } else { "before name ▾" }),
+                                    .child(if after { i18n::s().after_name } else { i18n::s().before_name }),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if let Some(br) = this.batch_rename.as_mut() {
@@ -630,8 +631,8 @@ impl Folio {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(field(0, "Name", &br.a))
-                .child(field(1, "Start at", &br.b)),
+                .child(field(0, i18n::s().name, &br.a))
+                .child(field(1, i18n::s().start_at, &br.b)),
         };
 
         let mut preview = div().flex().flex_col().gap_0p5().text_xs();
@@ -654,10 +655,11 @@ impl Folio {
             );
         }
         if plan.len() > 8 {
-            preview = preview.child(div().text_color(rgb(t.text_dim)).child(format!("…and {} more", plan.len() - 8)));
+            preview = preview.child(div().text_color(rgb(t.text_dim)).child(i18n::fmt_more(plan.len() - 8)));
         }
 
         let n = br.targets.len();
+        let changed = plan.iter().filter(|(from, to, problem)| from != to && problem.is_none()).count();
         modal_backdrop(cx.listener(|this, _, _, cx| {
             this.batch_rename = None;
             cx.notify();
@@ -675,16 +677,17 @@ impl Folio {
                 .border_color(rgb(t.border_strong))
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
-                .child(div().text_color(rgb(t.text)).child(format!("Rename {n} Items")))
+                .child(div().text_color(rgb(t.text)).child(i18n::fmt_batch_rename_title(n)))
                 .child(
                     div()
                         .flex()
                         .gap_1()
-                        .child(mode_tab(BatchMode::Replace, "Replace Text"))
-                        .child(mode_tab(BatchMode::Add, "Add Text"))
-                        .child(mode_tab(BatchMode::Number, "Number")),
+                        .child(mode_tab(BatchMode::Replace))
+                        .child(mode_tab(BatchMode::Add))
+                        .child(mode_tab(BatchMode::Number)),
                 )
                 .child(fields)
+                .child(div().text_xs().text_color(rgb(t.text_dim)).child(i18n::fmt_batch_preview_count(changed, n)))
                 .child(preview)
                 .child(
                     div()
@@ -701,7 +704,7 @@ impl Folio {
                                 .text_color(rgb(t.text))
                                 .bg(rgb(t.hover))
                                 .hover(|s| s.bg(rgb(t.selected)))
-                                .child("Cancel")
+                                .child(i18n::s().cancel)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.batch_rename = None;
                                     cx.notify();
@@ -717,7 +720,7 @@ impl Folio {
                                 .text_color(rgb(0xffffff))
                                 .bg(rgb(t.accent))
                                 .when(blocked, |s| s.opacity(0.5))
-                                .child("Rename")
+                                .child(i18n::s().rename)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.apply_batch_rename(cx);
                                 })),
@@ -762,7 +765,7 @@ impl Folio {
     /// is still where it left it (otherwise say why and leave it alone).
     pub(super) fn undo_last(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.undo_stack.pop() else {
-            self.set_notice("Nothing to undo".into(), cx);
+            self.set_notice(i18n::s().nothing_to_undo.into(), cx);
             return;
         };
         self.revert(entry, true, cx);
@@ -771,7 +774,7 @@ impl Folio {
     /// ⇧⌘Z: redo the most recently undone file operation.
     pub(super) fn redo_last(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.redo_stack.pop() else {
-            self.set_notice("Nothing to redo".into(), cx);
+            self.set_notice(i18n::s().nothing_to_redo.into(), cx);
             return;
         };
         self.revert(entry, false, cx);
@@ -780,13 +783,13 @@ impl Folio {
     /// Carry out `entry`'s reversal; its own inverse goes on the redo stack
     /// (`to_redo`: this is an undo) or back on the undo stack (a redo).
     fn revert(&mut self, entry: UndoEntry, to_redo: bool, cx: &mut Context<Self>) {
-        let (did, doing, verb) = if to_redo { ("Undid", "Undoing", "undo") } else { ("Redid", "Redoing", "redo") };
+        let undo = to_redo;
         let UndoEntry { label, op } = entry;
         let gone = |p: &Path| fs::symlink_metadata(p).is_err();
         let from_trash = matches!(op, UndoOp::Trashed(_));
         match op {
             UndoOp::Steps(steps) => {
-                let (id, prog) = self.begin_file_job(format!("{doing} {label}"), cx);
+                let (id, prog) = self.begin_file_job(i18n::fmt_reverting(undo, &label), cx);
                 cx.spawn(async move |this, cx| {
                     let (inverse, err) = cx.background_spawn(async move { reverse_steps(steps, &prog) }).await;
                     let _ = this.update(cx, |this, cx| {
@@ -794,7 +797,7 @@ impl Folio {
                         if !inverse.is_empty() {
                             this.record_inverse(UndoEntry { label: label.clone(), op: UndoOp::Steps(inverse) }, to_redo);
                         }
-                        this.set_notice(err.unwrap_or_else(|| format!("{did} {label}")), cx);
+                        this.set_notice(err.unwrap_or_else(|| i18n::fmt_reverted(undo, &label, 0)), cx);
                         this.refresh_all_panes(cx);
                     });
                 }).detach();
@@ -811,9 +814,9 @@ impl Folio {
                     self.record_inverse(UndoEntry { label: label.clone(), op: UndoOp::Trashed(trashed) }, to_redo);
                 }
                 let note = match (any, changed.len()) {
-                    (_, 0) => format!("{did} {label}"),
-                    (false, _) => format!("Couldn't {verb} {label} — changed since, so left in place"),
-                    (true, n) => format!("{did} {label}; left {} changed since in place", items_label(n)),
+                    (_, 0) => i18n::fmt_reverted(undo, &label, 0),
+                    (false, _) => i18n::fmt_revert_failed(undo, &label, i18n::RevertFailure::Changed),
+                    (true, n) => i18n::fmt_reverted(undo, &label, n),
                 };
                 self.set_notice(note, cx);
                 self.refresh_all_panes(cx);
@@ -828,23 +831,23 @@ impl Folio {
                     .map(|(orig, now)| (now, orig))
                     .collect();
                 if back.is_empty() {
-                    self.set_notice(format!("Couldn't {verb} {label} — the items have moved since"), cx);
+                    self.set_notice(i18n::fmt_revert_failed(undo, &label, i18n::RevertFailure::Moved), cx);
                     return;
                 }
                 let record = Record::Revert { label: label.clone(), to_redo, as_placed: from_trash };
-                self.start_transfer(back, TransferKind::Move, ConflictPolicy::Skip, format!("{doing} {label}"), record, cx);
+                self.start_transfer(back, TransferKind::Move, ConflictPolicy::Skip, i18n::fmt_reverting(undo, &label), record, cx);
             }
             UndoOp::Renamed(pairs) => {
                 let done = revert_renames(&pairs);
                 if done.is_empty() {
-                    self.set_notice(format!("Couldn't {verb} {label}"), cx);
+                    self.set_notice(i18n::fmt_revert_failed(undo, &label, i18n::RevertFailure::Other), cx);
                     return;
                 }
                 let inverse = UndoOp::Renamed(done.into_iter().map(|(from, to)| (to, from)).collect());
                 self.record_inverse(UndoEntry { label: label.clone(), op: inverse }, to_redo);
             }
         }
-        self.set_notice(format!("{did} {label}"), cx);
+        self.set_notice(i18n::fmt_reverted(undo, &label, 0), cx);
         self.refresh_all_panes(cx);
     }
 
@@ -881,9 +884,9 @@ impl Folio {
             let done = j.prog.done.load(Ordering::Relaxed).min(total);
             let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
             let detail = if total > 0 {
-                format!("{} of {}", format_size(false, done), format_size(false, total))
+                i18n::fmt_progress(&format_size(false, done), &format_size(false, total))
             } else {
-                "Preparing…".to_string()
+                i18n::s().preparing.to_string()
             };
             let prog = j.prog.clone();
             panel = panel.child(
@@ -969,16 +972,16 @@ impl Folio {
             return None; // Enter on an empty name just cancels, like Finder
         }
         if name.contains('/') {
-            return Some("Names can’t contain “/”");
+            return Some(i18n::s().name_no_slash);
         }
         if name.contains(':') {
-            return Some("Names can’t contain “:”");
+            return Some(i18n::s().name_no_colon);
         }
         if name == "." || name == ".." {
-            return Some("That name is reserved");
+            return Some(i18n::s().name_reserved);
         }
         if name.len() > 255 {
-            return Some("That name is too long");
+            return Some(i18n::s().name_too_long);
         }
         let current = r.path.file_name().map(|n| n.to_string_lossy().into_owned());
         // Renaming to itself (or a case-only variant on this case-insensitive
@@ -987,7 +990,7 @@ impl Folio {
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case(name));
         if !same && r.path.parent().is_some_and(|p| p.join(name).exists()) {
-            return Some("Another item here already has this name");
+            return Some(i18n::s().name_already_here);
         }
         None
     }
@@ -1242,7 +1245,7 @@ impl Folio {
         };
         let dest = unique_child(parent, &base);
         let _ = pane;
-        let label = format!("Duplicating {}", path_label(&path));
+        let label = i18n::fmt_duplicating(&path_label(&path));
         self.start_transfer(vec![(path, dest)], TransferKind::Copy, ConflictPolicy::KeepBoth, label, Record::Fresh, cx);
     }
 
@@ -1289,7 +1292,7 @@ impl Folio {
             };
             match std::os::unix::fs::symlink(t, &link) {
                 Ok(()) => made.push(link),
-                Err(e) => failed = Some(format!("Couldn't create a symlink to “{name}”: {e}")),
+                Err(e) => failed = Some(i18n::fmt_symlink_failed(&name, &e.to_string())),
             }
         }
         if !made.is_empty() {
@@ -1564,9 +1567,9 @@ impl Folio {
                 if let Some((f, e)) = failed.first() {
                     let name = path_label(f);
                     this.remote_error = Some(if failed.len() == 1 {
-                        format!("Couldn\u{2019}t download \u{201c}{name}\u{201d}: {e}")
+                        i18n::fmt_cloud_download_failed(&name, e)
                     } else {
-                        format!("Couldn\u{2019}t download {} files (e.g. \u{201c}{name}\u{201d}: {e})", failed.len())
+                        i18n::fmt_cloud_download_failures(failed.len(), &name, e)
                     });
                 }
                 // Re-read the folder so freshly-materialized files lose the badge.
@@ -1593,7 +1596,7 @@ impl Folio {
         // A newer Sync Now (or leaving the folder) retires this session's watch.
         self.cloud_sync_gen += 1;
         let sync_gen = self.cloud_sync_gen;
-        self.set_notice_sticky(format!("Syncing changes with {name}…"), cx);
+        self.set_notice_sticky(i18n::fmt_cloud_status(&name, 0, 0), cx);
         cx.spawn(async move |this, cx| {
             let d = dir.clone();
             let t = tool.clone();
@@ -1609,7 +1612,7 @@ impl Folio {
                 other => {
                     let err = match other {
                         Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                        Err(e) => format!("Sync failed: {e}"),
+                        Err(e) => i18n::fmt_sync_failed(&e.to_string()),
                     };
                     let _ = this.update(cx, |this, cx| {
                         if this.cloud_sync_gen == sync_gen {
@@ -1624,7 +1627,7 @@ impl Folio {
             if launched {
                 let _ = this.update(cx, |this, cx| {
                     if this.cloud_sync_gen == sync_gen {
-                        this.set_notice_sticky(format!("Started {name} — syncing changes…"), cx);
+                        this.set_notice_sticky(i18n::fmt_sync_started(&name), cx);
                     }
                 });
             }
@@ -1673,22 +1676,15 @@ impl Folio {
                     if settled || idle || timed_out {
                         this.refresh_pane(pane, cx);
                         let msg = if timed_out && (busy > 0 || !settled) {
-                            format!("{name} is still syncing in the background — folder reloaded with what's arrived so far.")
+                            i18n::fmt_sync_background(&name)
                         } else if changes == 0 {
-                            format!("Up to date with {name}.")
+                            i18n::fmt_sync_up_to_date(&name)
                         } else {
-                            let s = if changes == 1 { "" } else { "s" };
-                            format!("Synced {changes} change{s} from {name} — folder updated.")
+                            i18n::fmt_sync_completed(&name, changes)
                         };
                         this.set_notice(msg, cx);
                     } else {
-                        let mut msg = format!("Syncing changes with {name}…");
-                        if busy > 0 {
-                            msg.push_str(&format!(" {busy} item{} transferring", if busy == 1 { "" } else { "s" }));
-                        } else if changes > 0 {
-                            msg.push_str(&format!(" {changes} so far"));
-                        }
-                        this.set_notice_sticky(msg, cx);
+                        this.set_notice_sticky(i18n::fmt_cloud_status(&name, busy, changes), cx);
                     }
                 });
                 if settled || idle || timed_out {

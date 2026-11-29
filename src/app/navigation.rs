@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use gpui::{ClipboardItem, Context, KeyDownEvent, prelude::*, ScrollStrategy, Window};
 
+use crate::i18n;
 use crate::RECENTS_CAP;
 use crate::config::{home_dir, save_last_dir, write_path_list};
 use crate::fs_listing::{
@@ -367,7 +368,7 @@ impl Folio {
         let Some(server) = self.tab(pane).remote.clone() else {
             return;
         };
-        let base = if is_dir { "untitled folder" } else { "untitled file" };
+        let base = if is_dir { i18n::s().untitled_folder } else { i18n::s().untitled_file };
         let name = self.unique_remote_name(pane, base);
         let path = self.tab(pane).current_dir.join(&name);
         let remote_path = path.to_string_lossy().into_owned();
@@ -619,7 +620,7 @@ impl Folio {
                             let _ = Command::new("open").arg(&local).spawn();
                         }
                     }
-                    Err(e) => this.remote_error = Some(format!("Download failed: {e}")),
+                    Err(e) => this.remote_error = Some(i18n::fmt_download_failed(&e)),
                 }
                 cx.notify();
             });

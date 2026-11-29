@@ -9,7 +9,8 @@ use std::time::{Instant, SystemTime};
 use objc2_foundation::{NSFileManager, NSString, NSURL};
 use rayon::prelude::*;
 
-use crate::model::{items_label, path_label};
+use crate::i18n;
+use crate::model::path_label;
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -89,10 +90,10 @@ pub(crate) fn zip_command(parent: &Path, dest: &Path, names: &[String]) -> Comma
     command
 }
 
-fn validate_copy_destination(src: &Path, dir: &Path) -> std::io::Result<()> {
+fn validate_copy_destination(src: &Path, dir: &Path, locale: i18n::Locale) -> std::io::Result<()> {
     if fs::symlink_metadata(src)?.is_dir() && fs::canonicalize(dir)?.starts_with(fs::canonicalize(src)?) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-            "a folder cannot be copied into itself or its own descendant"));
+            i18n::strings_for(locale).self_copy));
     }
     Ok(())
 }
@@ -127,13 +128,24 @@ pub(crate) enum ConflictPolicy {
 }
 
 /// Live progress of one background copy/move, shared with its worker.
-#[derive(Default)]
 pub(crate) struct JobProgress {
+    locale: i18n::Locale,
     /// Bytes that need copying; grows while a size walk runs alongside the
     /// copy (0 for pure renames).
     pub(crate) total: AtomicU64,
     pub(crate) done: AtomicU64,
     pub(crate) cancel: AtomicBool,
+}
+
+impl Default for JobProgress {
+    fn default() -> Self {
+        Self {
+            locale: i18n::locale(),
+            total: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            cancel: AtomicBool::new(false),
+        }
+    }
 }
 
 /// A copy/move in flight, as the progress panel sees it.
@@ -195,14 +207,14 @@ pub(crate) enum UndoStep {
 impl UndoOp {
     pub(crate) fn label(&self) -> String {
         match self {
-            UndoOp::Moved(p) => format!("Move of {}", items_label(p.len())),
-            UndoOp::Renamed(p) if p.len() == 1 => format!("Rename of “{}”", path_label(&p[0].1)),
-            UndoOp::Renamed(p) => format!("Rename of {}", items_label(p.len())),
-            UndoOp::Trashed(p) => format!("Move to Trash of {}", items_label(p.len())),
-            UndoOp::Created(p) if p.len() == 1 => format!("New “{}”", path_label(&p[0])),
-            UndoOp::Created(p) => format!("New {}", items_label(p.len())),
-            UndoOp::Placed(p) => format!("Copy of {}", items_label(p.len())),
-            UndoOp::Steps(_) => "Partial move".into(),
+            UndoOp::Moved(p) => i18n::fmt_move_of(p.len()),
+            UndoOp::Renamed(p) if p.len() == 1 => i18n::fmt_rename_of_name(&path_label(&p[0].1)),
+            UndoOp::Renamed(p) => i18n::fmt_rename_of(p.len()),
+            UndoOp::Trashed(p) => i18n::fmt_trash_of(p.len()),
+            UndoOp::Created(p) if p.len() == 1 => i18n::fmt_new_item_name(&path_label(&p[0])),
+            UndoOp::Created(p) => i18n::fmt_new_items(p.len()),
+            UndoOp::Placed(p) => i18n::fmt_copy_of(p.len()),
+            UndoOp::Steps(_) => i18n::s().partial_move.into(),
         }
     }
 }
@@ -669,7 +681,7 @@ pub(crate) fn copy_item(
     cx: &CopyCtx,
     manifest: Option<&Mutex<Vec<SrcStamp>>>,
 ) -> std::io::Result<bool> {
-    validate_copy_destination(src, staged.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    validate_copy_destination(src, staged.parent().ok_or(std::io::ErrorKind::InvalidInput)?, cx.prog.locale)?;
     const CLONE_NOFOLLOW: u32 = 0x0001;
     let md = fs::symlink_metadata(src)?;
     if cx.clone && manifest.is_none() && md.is_dir() {
@@ -794,7 +806,7 @@ struct SourceCleanup {
 
 /// Check before deleting children (which change their parents' dates).
 /// Keep an exact list of successful removals for partial-move undo.
-fn delete_moved_sources(manifest: Vec<SrcStamp>) -> SourceCleanup {
+fn delete_moved_sources(manifest: Vec<SrcStamp>, locale: i18n::Locale) -> SourceCleanup {
     // Check everything first: deleting a child touches its folder's dates.
     let mut result = SourceCleanup::default();
     let mut doomed = Vec::new();
@@ -803,7 +815,7 @@ fn delete_moved_sources(manifest: Vec<SrcStamp>) -> SourceCleanup {
             Ok(m) if SrcStamp::of(&s.path, &m) == s => doomed.push(s),
             Ok(_) => result.changed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => result.removed.push(s.path),
-            Err(e) => result.errors.push(format!("Couldn't inspect “{}”: {e}", path_label(&s.path))),
+            Err(e) => result.errors.push(i18n::fmt_inspect_failed(locale, &path_label(&s.path), &e)),
         }
     }
     doomed.sort_by_key(|s| std::cmp::Reverse(s.path.components().count()));
@@ -812,17 +824,17 @@ fn delete_moved_sources(manifest: Vec<SrcStamp>) -> SourceCleanup {
         match if s.is_dir { fs::remove_dir(&s.path) } else { fs::remove_file(&s.path) } {
             Ok(()) => result.removed.push(s.path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => result.removed.push(s.path),
-            Err(e) => result.errors.push(format!("Couldn't remove “{}”: {e}", path_label(&s.path))),
+            Err(e) => result.errors.push(i18n::fmt_remove_failed(locale, &path_label(&s.path), &e)),
         }
     }
     result
 }
 
-fn place_error(verb: &str, src: &Path, dest: &Path, e: &std::io::Error) -> String {
+fn place_error(locale: i18n::Locale, kind: TransferKind, src: &Path, dest: &Path, e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::AlreadyExists {
-        format!("“{}” already exists there", path_label(dest))
+        i18n::fmt_transfer_conflict(locale, &path_label(dest))
     } else {
-        format!("Couldn't {verb} “{}”: {e}", path_label(src))
+        i18n::fmt_file_placement_error(locale, kind == TransferKind::Move, &path_label(src), e)
     }
 }
 
@@ -837,15 +849,16 @@ fn transfer_by_copy(
     cx: &CopyCtx,
     swept: &mut HashSet<PathBuf>,
 ) -> Result<(Placed, Option<String>), Option<String>> {
+    let locale = cx.prog.locale;
     let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
-        return Err(Some(format!("Couldn't copy “{}”", path_label(src))));
+        return Err(Some(i18n::fmt_copy_failed(locale, &path_label(src))));
     };
     if swept.insert(dir.to_path_buf()) {
         sweep_stale_partials(dir);
     }
     // Fast path only — the publish below is what actually guarantees it.
     if policy == ConflictPolicy::Skip && fs::symlink_metadata(dest).is_ok() {
-        return Err(Some(format!("“{}” already exists there", path_label(dest))));
+        return Err(Some(i18n::fmt_transfer_conflict(locale, &path_label(dest))));
     }
     let staged = staged_path(dir, name);
     let manifest = (kind == TransferKind::Move).then(|| Mutex::new(Vec::new()));
@@ -856,14 +869,14 @@ fn transfer_by_copy(
             if cx.prog.cancel.load(Ordering::Relaxed) || e.kind() == std::io::ErrorKind::Interrupted {
                 return Err(None);
             }
-            return Err(Some(format!("Couldn't copy “{}”: {e}", path_label(src))));
+            return Err(Some(i18n::fmt_file_placement_error(locale, false, &path_label(src), &e)));
         }
     };
     let dest = match place(dest, policy, |d| rename_excl(&staged, d)) {
         Ok(d) => d,
         Err(e) => {
             remove_staged(&staged);
-            return Err(Some(place_error("copy", src, dest, &e)));
+            return Err(Some(place_error(locale, TransferKind::Copy, src, dest, &e)));
         }
     };
     let mut note = None;
@@ -873,19 +886,18 @@ fn transfer_by_copy(
         let mut removed = Vec::new();
         // The copy must be on disk before any original goes.
         if let Err(e) = full_barrier(dir) {
-            note = Some(format!("Couldn't flush “{}” to disk ({e}); kept the original", path_label(src)));
+            note = Some(i18n::fmt_copy_to_disk_failed(locale, &path_label(src), &e));
         } else {
             hook_before_delete();
-            let cleanup = delete_moved_sources(manifest);
+            let cleanup = delete_moved_sources(manifest, locale);
             removed = cleanup.removed;
             if !cleanup.errors.is_empty() {
-                note = Some(format!("Move copied “{}”, but source cleanup was incomplete: {} ({} errors)",
-                    path_label(src), cleanup.errors[0], cleanup.errors.len()));
+                note = Some(i18n::fmt_cleanup_failed(locale, &path_label(src), &cleanup.errors[0], cleanup.errors.len()));
                 if cleanup.changed > 0 {
-                    note.as_mut().unwrap().push_str("; sources changed during the move and were kept");
+                    note.as_mut().unwrap().push_str(i18n::strings_for(locale).move_sources_retained);
                 }
             } else if cleanup.changed > 0 {
-                note = Some(format!("“{}” changed during the move; kept the original", path_label(src)));
+                note = Some(i18n::fmt_move_source_changed(locale, &path_label(src)));
             }
         }
         if !removed.iter().any(|path| path == src) {
@@ -932,9 +944,9 @@ pub(crate) fn run_transfer(
     let mut to_copy = Vec::new();
     for (src, dest) in pairs {
         if let Err(e) = dest.parent().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
-            .and_then(|dir| validate_copy_destination(src, dir))
+            .and_then(|dir| validate_copy_destination(src, dir, prog.locale))
         {
-            notes.push(place_error("transfer", src, dest, &e));
+            notes.push(place_error(prog.locale, kind, src, dest, &e));
             continue;
         }
         if kind == TransferKind::Move && !hook_force_exdev() {
@@ -945,7 +957,7 @@ pub(crate) fn run_transfer(
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
                 Err(e) => {
-                    notes.push(place_error("move", src, dest, &e));
+                    notes.push(place_error(prog.locale, kind, src, dest, &e));
                     continue;
                 }
             }
@@ -981,7 +993,7 @@ pub(crate) fn run_transfer(
     let err = match notes.len() {
         0 => None,
         1 => notes.pop(),
-        n => Some(format!("{} (+{} more)", notes[0], n - 1)),
+        n => Some(i18n::fmt_additional_errors(prog.locale, &notes[0], n - 1)),
     };
     TransferOutcome { placed, err }
 }
@@ -993,14 +1005,15 @@ pub(crate) fn run_transfer(
 /// completed steps are retained, so partial undo/redo remains reversible.
 pub(crate) fn reverse_steps(steps: Vec<UndoStep>, prog: &JobProgress) -> (Vec<UndoStep>, Option<String>) {
     let mut inverse = Vec::new();
+    let strings = i18n::strings_for(prog.locale);
     for step in steps {
         if prog.cancel.load(Ordering::Relaxed) {
-            return (inverse, Some("Undo/redo cancelled; completed steps remain reversible".into()));
+            return (inverse, Some(strings.undo_cancelled.into()));
         }
         let (mut back, err) = match step {
             UndoStep::Check { path, stamp } => {
                 if !stamp.complete || tree_stamp(&path) != stamp {
-                    return (inverse, Some(format!("“{}” changed or couldn't be read; left in place", path_label(&path))));
+                    return (inverse, Some(i18n::fmt_restore_source_changed(prog.locale, &path_label(&path))));
                 }
                 (Vec::new(), None)
             }
@@ -1009,13 +1022,13 @@ pub(crate) fn reverse_steps(steps: Vec<UndoStep>, prog: &JobProgress) -> (Vec<Un
                 if as_placed {
                     for p in &mut out.placed { p.stamp = Some(tree_stamp(&p.dest)); }
                 }
-                let err = out.err.or_else(|| out.placed.is_empty().then(|| "Couldn't restore item; kept the complete copy".into()));
+                let err = out.err.or_else(|| out.placed.is_empty().then(|| strings.restore_failed.into()));
                 (transfer_undo_steps(kind, out.placed, as_placed), err)
             }
             UndoStep::Trash { path, stamp } => {
                 let label = path_label(&path);
                 let (trashed, _) = trash_unchanged(vec![(path, stamp)]);
-                let err = trashed.is_empty().then(|| format!("Couldn't undo “{label}”: changed, missing, or couldn't move to Trash"));
+                let err = trashed.is_empty().then(|| i18n::fmt_undo_trash_failed(prog.locale, &label));
                 let back = trashed.into_iter().map(|(dest, src)| UndoStep::Transfer {
                     src, dest, kind: TransferKind::Move, as_placed: true,
                 }).collect();

@@ -9,6 +9,7 @@ use gpui::{
     relative, rgb, rgba, ScrollWheelEvent, Window,
 };
 
+use crate::i18n;
 use crate::config::{home_dir, write_string_list};
 use crate::keymap::{
     canon_keystroke, char_byte, KeyAction, keymap, next_word_boundary, prev_word_boundary,
@@ -19,7 +20,7 @@ use crate::macos::{
     pasteboard_file_paths, show_share_picker,
 };
 use crate::model::{
-    Action, items_label, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
+    Action, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
     SortKey, Tab, TextField, ViewMode,
 };
 use crate::prefs::{apply_prefs, palette_alpha, prefs};
@@ -149,7 +150,7 @@ impl Folio {
     /// Default items shown when the query is empty: the available commands.
     fn default_commands(&self) -> Vec<PaletteItem> {
         vec![PaletteItem {
-            title: "Copy current directory".to_string(),
+            title: i18n::s().copy_current_directory.to_string(),
             subtitle: self.active_tab().current_dir.to_string_lossy().into_owned(),
             action: Action::CopyDir,
             is_dir: true,
@@ -160,7 +161,7 @@ impl Folio {
 
     /// Recompute the palette contents for the current query. Path-like queries
     /// resolve synchronously; name queries kick off a debounced async search.
-    fn refresh_palette(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_palette(&mut self, cx: &mut Context<Self>) {
         self.search_gen = self.search_gen.wrapping_add(1);
         let gen = self.search_gen;
         self.selected = 0;
@@ -181,7 +182,7 @@ impl Folio {
             let (base, partial) = split_path_query(&q);
             if !base.is_dir() {
                 self.palette_items = vec![PaletteItem {
-                    title: "Path not found".to_string(),
+                    title: i18n::s().path_not_found.to_string(),
                     subtitle: base.to_string_lossy().into_owned(),
                     action: Action::None,
                     is_dir: false,
@@ -380,17 +381,17 @@ impl Folio {
     fn palette_action_list(&self) -> Vec<(PaletteAction, &'static str)> {
         match self.palette_items.get(self.selected).map(|i| &i.action) {
             Some(Action::Open(_, true)) => vec![
-                (PaletteAction::Open, "Open folder"),
-                (PaletteAction::OpenNewTab, "Open in new tab"),
-                (PaletteAction::RevealFinder, "Reveal in Finder"),
-                (PaletteAction::CopyPath, "Copy path"),
+                (PaletteAction::Open, i18n::s().open_folder),
+                (PaletteAction::OpenNewTab, i18n::s().open_new_tab),
+                (PaletteAction::RevealFinder, i18n::s().reveal_in_finder),
+                (PaletteAction::CopyPath, i18n::s().copy_path_action),
             ],
             Some(Action::Open(_, false)) => vec![
-                (PaletteAction::Open, "Open file"),
-                (PaletteAction::RevealFolio, "Show in enclosing folder"),
-                (PaletteAction::OpenNewTab, "Open folder in new tab"),
-                (PaletteAction::RevealFinder, "Reveal in Finder"),
-                (PaletteAction::CopyPath, "Copy path"),
+                (PaletteAction::Open, i18n::s().open_file),
+                (PaletteAction::RevealFolio, i18n::s().show_enclosing_folder),
+                (PaletteAction::OpenNewTab, i18n::s().open_folder_new_tab),
+                (PaletteAction::RevealFinder, i18n::s().reveal_in_finder),
+                (PaletteAction::CopyPath, i18n::s().copy_path_action),
             ],
             _ => Vec::new(),
         }
@@ -731,7 +732,7 @@ impl Folio {
                 let shown = np.show_hidden;
                 apply_prefs(np, cx);
                 self.refresh_all_panes(cx);
-                self.set_notice(if shown { "Showing hidden files" } else { "Hiding hidden files" }.into(), cx);
+                self.set_notice(if shown { i18n::s().showing_hidden } else { i18n::s().hiding_hidden }.into(), cx);
             }
             KeyAction::CopyFiles | KeyAction::CutFiles => {
                 let targets = self.action_targets(pane);
@@ -740,8 +741,7 @@ impl Folio {
                     let cut = action == KeyAction::CutFiles;
                     let n = targets.len();
                     self.clipboard_cut = cut.then_some(targets);
-                    let verb = if cut { "Cut" } else { "Copied" };
-                    self.set_notice(format!("{verb} {}{}", items_label(n), if cut { " — paste to move" } else { "" }), cx);
+                    self.set_notice(i18n::fmt_clipboard_notice(cut, n), cx);
                 }
             }
             KeyAction::PasteFiles | KeyAction::PasteMove => {
@@ -750,7 +750,7 @@ impl Folio {
                 }
                 let srcs = pasteboard_file_paths();
                 if srcs.is_empty() {
-                    self.set_notice("Nothing to paste".into(), cx);
+                    self.set_notice(i18n::s().nothing_to_paste.into(), cx);
                     return;
                 }
                 let dest = self.paste_destination(pane);
@@ -1451,7 +1451,7 @@ impl Folio {
         let input = if self.query.is_empty() {
             div()
                 .text_color(rgb(t.text_dim))
-                .child("Type a path, or a file/folder name…")
+                .child(i18n::s().palette_placeholder)
         } else if let Some((lo, hi)) = self.query_sel() {
             let (bl, bh) = (self.query_byte(lo), self.query_byte(hi));
             div()
@@ -1477,10 +1477,10 @@ impl Folio {
 
         // What Enter would do to the current selection (footer hint).
         let enter_label = match self.palette_items.get(self.selected).map(|i| &i.action) {
-            Some(Action::Open(_, true)) => "Open folder",
-            Some(Action::Open(_, false)) => "Open file",
-            Some(_) => "Run",
-            None => "Open",
+            Some(Action::Open(_, true)) => i18n::s().open_folder,
+            Some(Action::Open(_, false)) => i18n::s().open_file,
+            Some(_) => i18n::s().run,
+            None => i18n::s().open,
         };
         let has_actions = !self.palette_action_list().is_empty();
 
@@ -1542,15 +1542,15 @@ impl Folio {
                     .text_xs()
                     .text_color(rgb(t.text_dim))
                     .child(palette_hint("↩", enter_label))
-                    .when(has_actions, |f| f.child(palette_hint("⌘K", "Actions")))
-                    .child(palette_hint("↑↓", "Navigate"))
-                    .child(palette_hint("esc", "Close"))
+                    .when(has_actions, |f| f.child(palette_hint("⌘K", i18n::s().actions)))
+                    .child(palette_hint("↑↓", i18n::s().navigate))
+                    .child(palette_hint("esc", i18n::s().close))
                     // Index status, right-aligned: file results may be
                     // Spotlight-backed (still indexing) or incomplete.
                     .children(
                         match self.index.as_deref() {
-                            None => Some("Indexing…"),
-                            Some(idx) if idx.partial => Some("Partial index"),
+                            None => Some(i18n::s().indexing),
+                            Some(idx) if idx.partial => Some(i18n::s().partial_index),
                             _ => None,
                         }
                         .map(|note| div().ml_auto().child(note)),
@@ -1984,7 +1984,7 @@ impl Folio {
             div()
                 .min_w(px(80.0))
                 .text_color(rgb(t.text_dim))
-                .child("filter…  kind: ext: size: date: content:")
+                .child(i18n::s().filter_placeholder)
         } else if let Some((lo, hi)) = self.find_sel(pane) {
             let (bl, bh) = (char_byte(query, lo), char_byte(query, hi));
             div()
@@ -2030,7 +2030,7 @@ impl Folio {
                 div()
                     .flex_none()
                     .text_color(rgb(if filtered { t.accent } else { t.text_muted }))
-                    .child("Filter"),
+                    .child(i18n::s().filter),
             )
             .child(field)
             .child(
@@ -2039,9 +2039,9 @@ impl Folio {
                     .text_color(rgb(t.text_muted))
                     .text_xs()
                     .child(if content_pending {
-                        "searching…".to_string()
+                        i18n::s().searching.to_string()
                     } else {
-                        format!("{count}")
+                        i18n::fmt_filter_matches(count, tab.entries.len())
                     }),
             )
     }
@@ -2074,7 +2074,7 @@ impl Folio {
                 .text_color(rgb(t.text_muted))
                 .hover(|s| s.text_color(rgb(t.text)).border_color(rgb(t.accent)))
                 .child(div().flex_none().text_xs().child("🔍"))
-                .child(div().flex_none().child("Filter"))
+                .child(div().flex_none().child(i18n::s().filter))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.active_pane = pane;
                     this.open_find(pane, cx);

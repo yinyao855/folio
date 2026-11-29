@@ -16,7 +16,8 @@ use objc2_foundation::{NSData, NSString, NSURL};
 
 use crate::fs_ops::{is_image, is_pdf};
 use crate::macos::icon_element_sized;
-use crate::model::{format_date, format_size, kind_label};
+use crate::i18n;
+use crate::model::{format_date, format_size, kind_display_label};
 use crate::theme::{Theme, theme};
 
 thread_local! {
@@ -211,7 +212,7 @@ pub(crate) enum PreviewContent {
     Listing { total: usize, items: Vec<(String, bool)>, archive: bool },
     /// Video / audio: poster frame or artwork, whether AVFoundation can play
     /// it, and Spotlight details (duration, codecs, …).
-    Media { poster: Option<Arc<RenderImage>>, video: bool, playable: bool, details: Vec<(String, String)> },
+    Media { poster: Option<Arc<RenderImage>>, video: bool, playable: bool, details: Vec<(MediaField, String)> },
     /// Nothing better than the icon (unknown binary, unreadable, …).
     Nothing,
 }
@@ -965,9 +966,39 @@ fn build_media_preview(path: &Path, video: bool) -> PreviewContent {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaField {
+    Title,
+    Artist,
+    Album,
+    Duration,
+    Dimensions,
+    Codecs,
+    BitRate,
+    SampleRate,
+    Channels,
+}
+
+impl MediaField {
+    pub(crate) fn label(self) -> &'static str {
+        let strings = i18n::s();
+        match self {
+            Self::Title => strings.title,
+            Self::Artist => strings.artist,
+            Self::Album => strings.album,
+            Self::Duration => strings.duration,
+            Self::Dimensions => strings.dimensions,
+            Self::Codecs => strings.codecs,
+            Self::BitRate => strings.bit_rate,
+            Self::SampleRate => strings.sample_rate,
+            Self::Channels => strings.channels,
+        }
+    }
+}
+
 /// Duration, dimensions, codecs, bitrate, sample rate and tags from
 /// Spotlight (`mdls`), as display pairs. Missing fields are skipped.
-fn media_details(path: &Path) -> Vec<(String, String)> {
+fn media_details(path: &Path) -> Vec<(MediaField, String)> {
     let keys = [
         "kMDItemTitle",
         "kMDItemAuthors",
@@ -1011,37 +1042,33 @@ fn media_details(path: &Path) -> Vec<(String, String)> {
         }
     }
     let mut out = Vec::new();
-    let mut push = |label: &str, v: Option<String>| {
+    let mut push = |field: MediaField, v: Option<String>| {
         if let Some(v) = v {
-            out.push((label.to_string(), v));
+            out.push((field, v));
         }
     };
-    push("Title", vals.get("kMDItemTitle").cloned());
-    push("Artist", vals.get("kMDItemAuthors").cloned());
-    push("Album", vals.get("kMDItemAlbum").cloned());
+    push(MediaField::Title, vals.get("kMDItemTitle").cloned());
+    push(MediaField::Artist, vals.get("kMDItemAuthors").cloned());
+    push(MediaField::Album, vals.get("kMDItemAlbum").cloned());
     push(
-        "Duration",
+        MediaField::Duration,
         vals.get("kMDItemDurationSeconds").and_then(|s| s.parse::<f64>().ok()).map(format_duration),
     );
     if let (Some(w), Some(h)) = (vals.get("kMDItemPixelWidth"), vals.get("kMDItemPixelHeight")) {
-        push("Dimensions", Some(format!("{w} × {h}")));
+        push(MediaField::Dimensions, Some(format!("{w} × {h}")));
     }
-    push("Codecs", vals.get("kMDItemCodecs").cloned());
+    push(MediaField::Codecs, vals.get("kMDItemCodecs").cloned());
     push(
-        "Bit rate",
+        MediaField::BitRate,
         vals.get("kMDItemTotalBitRate").and_then(|s| s.parse::<f64>().ok()).map(|b| format!("{:.0} kbps", b / 1000.0)),
     );
     push(
-        "Sample rate",
+        MediaField::SampleRate,
         vals.get("kMDItemAudioSampleRate").and_then(|s| s.parse::<f64>().ok()).map(|r| format!("{:.1} kHz", r / 1000.0)),
     );
     push(
-        "Channels",
-        vals.get("kMDItemAudioChannelCount").map(|c| match c.as_str() {
-            "1" => "Mono".to_string(),
-            "2" => "Stereo".to_string(),
-            n => format!("{n} channels"),
-        }),
+        MediaField::Channels,
+        vals.get("kMDItemAudioChannelCount").cloned(),
     );
     out
 }
@@ -1240,14 +1267,51 @@ pub(crate) fn render_md_block(b: &MdBlock) -> AnyElement {
 /// Everything we display in the Information inspector for one file.
 #[derive(Clone)]
 pub(crate) struct FileInfo {
-    pub(crate) kind: String,
+    is_dir: bool,
     pub(crate) size: String,
-    pub(crate) created: String,
-    pub(crate) modified: String,
-    pub(crate) accessed: String,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+    accessed: Option<std::time::SystemTime>,
     pub(crate) dimensions: Option<String>,
-    pub(crate) color: Option<String>,
-    pub(crate) signed: Option<String>,
+    color: Option<image::ColorType>,
+    signed: Option<CodeSignature>,
+}
+
+impl FileInfo {
+    pub(crate) fn kind(&self, path: &Path) -> String {
+        kind_display_label(&path.file_name().unwrap_or_default().to_string_lossy(), self.is_dir)
+    }
+
+    pub(crate) fn created(&self) -> String {
+        format_date(self.created)
+    }
+
+    pub(crate) fn modified(&self) -> String {
+        format_date(self.modified)
+    }
+
+    pub(crate) fn accessed(&self) -> String {
+        format_date(self.accessed)
+    }
+
+    pub(crate) fn color(&self) -> Option<&'static str> {
+        self.color.map(color_label)
+    }
+
+    pub(crate) fn signature(&self) -> Option<&str> {
+        match self.signed.as_ref()? {
+            CodeSignature::Unsigned => Some(i18n::s().not_signed),
+            CodeSignature::Signed => Some(i18n::s().signed),
+            CodeSignature::Authority(name) => Some(name),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CodeSignature {
+    Unsigned,
+    Signed,
+    Authority(String),
 }
 
 /// Gather file information (cheap calls only; image header read, optional
@@ -1256,9 +1320,9 @@ pub(crate) fn gather_info(path: &Path) -> FileInfo {
     let md = fs::metadata(path).ok();
     let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
     let size = md.as_ref().map(|m| format_size(is_dir, m.len())).unwrap_or_else(|| "--".into());
-    let created = format_date(md.as_ref().and_then(|m| m.created().ok()));
-    let modified = format_date(md.as_ref().and_then(|m| m.modified().ok()));
-    let accessed = format_date(md.as_ref().and_then(|m| m.accessed().ok()));
+    let created = md.as_ref().and_then(|m| m.created().ok());
+    let modified = md.as_ref().and_then(|m| m.modified().ok());
+    let accessed = md.as_ref().and_then(|m| m.accessed().ok());
 
     // Image dimensions + color, both from the header only (no full decode).
     let (mut dimensions, mut color) = (None, None);
@@ -1267,7 +1331,7 @@ pub(crate) fn gather_info(path: &Path) -> FileInfo {
         use image::ImageDecoder;
         if let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
             if let Ok(decoder) = reader.into_decoder() {
-                color = Some(color_label(decoder.color_type()));
+                color = Some(decoder.color_type());
             }
         }
     }
@@ -1276,7 +1340,7 @@ pub(crate) fn gather_info(path: &Path) -> FileInfo {
     let signed = code_signature(path, is_dir);
 
     FileInfo {
-        kind: kind_label(path.file_name().and_then(|n| n.to_str()).unwrap_or(""), is_dir),
+        is_dir,
         size,
         created,
         modified,
@@ -1287,20 +1351,20 @@ pub(crate) fn gather_info(path: &Path) -> FileInfo {
     }
 }
 
-fn color_label(c: image::ColorType) -> String {
+fn color_label(c: image::ColorType) -> &'static str {
     use image::ColorType::*;
+    let strings = i18n::s();
     match c {
-        L8 | L16 => "Grayscale",
-        La8 | La16 => "Grayscale + Alpha",
-        Rgb8 | Rgb16 | Rgb32F => "RGB",
-        Rgba8 | Rgba16 | Rgba32F => "RGB + Alpha",
-        _ => "Other",
+        L8 | L16 => strings.grayscale,
+        La8 | La16 => strings.grayscale_alpha,
+        Rgb8 | Rgb16 | Rgb32F => strings.rgb,
+        Rgba8 | Rgba16 | Rgba32F => strings.rgb_alpha,
+        _ => strings.other,
     }
-    .to_string()
 }
 
 /// Returns a short code-signature status for apps/executables, else `None`.
-fn code_signature(path: &Path, is_dir: bool) -> Option<String> {
+fn code_signature(path: &Path, is_dir: bool) -> Option<CodeSignature> {
     let is_app = path.extension().and_then(|e| e.to_str()) == Some("app");
     if !is_app && is_dir {
         return None;
@@ -1312,11 +1376,11 @@ fn code_signature(path: &Path, is_dir: bool) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        return is_app.then(|| "Not signed".to_string());
+        return is_app.then_some(CodeSignature::Unsigned);
     }
     let authority = text
         .lines()
         .find_map(|l| l.strip_prefix("Authority="))
         .map(|a| a.to_string());
-    Some(authority.unwrap_or_else(|| "Signed".to_string()))
+    Some(authority.map_or(CodeSignature::Signed, CodeSignature::Authority))
 }

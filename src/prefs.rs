@@ -5,6 +5,7 @@ use gpui::App;
 
 use crate::config::save_prefs;
 use crate::fs_listing::SHOW_HIDDEN;
+use crate::i18n::Language;
 use crate::model::{SortKey, ViewMode};
 
 // ----- feature preferences (the General tab toggles) -------------------------
@@ -12,6 +13,7 @@ use crate::model::{SortKey, ViewMode};
 /// User-toggleable features.
 #[derive(Clone, Copy)]
 pub(crate) struct Prefs {
+    pub(crate) language: Language,
     /// Show a terminal-style command input at the bottom of the explorer.
     pub(crate) terminal: bool,
     /// Also show a scrollback of what you've typed / command output.
@@ -68,40 +70,13 @@ pub(crate) struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs {
-            terminal: false,
-            term_history: false,
-            preview: false,
-            preview_pages: true,
-            info: false,
-            show_parent: true,
-            sidebar_collapsed: false,
-            recent_limit: 3,
-            palette_history: false,
-            groups_enabled: false,
-            show_filter_button: true,
-            show_fps: false,
-            script_actions: false,
-            ssh_use_system: true,
-            ssh_configured: false,
-            waterfall: false,
-            palette_opacity: 92,
-            show_hidden: false,
-            settings_in_tab: false,
-            double_click_folders: false,
-            enter_opens: false,
-            group_by_kind: false,
-            folders_first: true,
-        }
+        Self::DEFAULT
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PrefsGlobal(pub(crate) Prefs);
-impl gpui::Global for PrefsGlobal {}
-
-thread_local! {
-    static ACTIVE_PREFS: RefCell<Prefs> = const { RefCell::new(Prefs {
+impl Prefs {
+    const DEFAULT: Self = Self {
+        language: Language::System,
         terminal: false,
         term_history: false,
         preview: false,
@@ -125,7 +100,15 @@ thread_local! {
         enter_opens: false,
         group_by_kind: false,
         folders_first: true,
-    }) };
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PrefsGlobal(pub(crate) Prefs);
+impl gpui::Global for PrefsGlobal {}
+
+thread_local! {
+    static ACTIVE_PREFS: RefCell<Prefs> = const { RefCell::new(Prefs::DEFAULT) };
 }
 
 /// The active preferences. Read this anywhere in render code.
@@ -149,6 +132,7 @@ pub(crate) fn apply_prefs(p: Prefs, cx: &mut App) {
     set_active_prefs(p);
     save_prefs(&p);
     cx.set_global(PrefsGlobal(p));
+    crate::refresh_app_menus(cx);
     cx.refresh_windows();
 }
 

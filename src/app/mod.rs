@@ -22,6 +22,7 @@ use gpui::{
     size, UniformListScrollHandle, UTF16Selection, Window,
 };
 
+use crate::i18n;
 use crate::{
     CloseTab, FocusSearch, GoApplications, GoBack, GoComputer, GoForward, GoHome, MoveToTrash,
     NewFolder, NewTab, ToggleSidebar, ViewColumns, ViewGallery, ViewIcons, ViewList,
@@ -225,6 +226,7 @@ pub(crate) struct Folio {
     /// Bumped on every context-menu hover; a delayed flyout switch only
     /// applies if nothing was hovered since.
     menu_hover_gen: u64,
+    last_locale: i18n::Locale,
     /// The Settings view shown by a Settings tab (created on first use).
     settings_view: Option<Entity<Settings>>,
     /// Text macOS is still composing (a dead key like ~ or ´ waiting for its
@@ -248,6 +250,14 @@ impl Folio {
         cx.observe_global::<PrefsGlobal>(|this, cx| {
             let p = cx.global::<PrefsGlobal>().0;
             set_active_prefs(p);
+            let locale = i18n::locale();
+            if this.last_locale != locale {
+                this.last_locale = locale;
+                this.context_menu = None;
+                if this.palette_open {
+                    this.refresh_palette(cx);
+                }
+            }
             if this.last_folders_first != p.folders_first {
                 this.last_folders_first = p.folders_first;
                 for pane in &mut this.panes {
@@ -581,6 +591,7 @@ impl Folio {
             kb_pivot: None,
             shortcut_help: None,
             menu_hover_gen: 0,
+            last_locale: i18n::locale(),
             settings_view: None,
             ime_marked: None,
         }
@@ -720,7 +731,7 @@ impl Folio {
         let total = tab.entries.len();
         let sel = tab.selection.len();
         let summary = if tab.settings {
-            "Settings".to_string()
+            i18n::s().settings.to_string()
         } else if sel == 0 {
             items_label(total)
         } else {
@@ -738,21 +749,10 @@ impl Folio {
                     }
                 }
             }
-            let mut parts = Vec::new();
-            if folders > 0 {
-                parts.push(if folders == 1 { "1 folder".to_string() } else { format!("{folders} folders") });
-            }
-            if files > 0 {
-                parts.push(if files == 1 { "1 file".to_string() } else { format!("{files} files") });
-            }
-            let what = if parts.is_empty() { items_label(sel) } else { parts.join(", ") };
-            if bytes > 0 {
-                format!("{what} selected ({}) of {total}", format_size(false, bytes))
-            } else {
-                format!("{what} selected of {total}")
-            }
+            let bytes = (bytes > 0).then(|| format_size(false, bytes));
+            i18n::fmt_selected_summary(folders, files, sel, bytes.as_deref(), total)
         };
-        let clip = self.clipboard_cut.as_ref().map(|c| format!("✂ {} to move", items_label(c.len())));
+        let clip = self.clipboard_cut.as_ref().map(|c| i18n::fmt_cut_badge(c.len()));
         div()
             .flex_none()
             .h(px(24.0))
@@ -770,7 +770,7 @@ impl Folio {
                     .id("footer-help")
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(t.text)))
-                    .child("F1 · Shortcuts")
+                    .child(i18n::s().shortcut_footer)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.shortcut_help = Some(String::new());
                         cx.notify();
@@ -855,13 +855,14 @@ impl Folio {
             _ => return,
         };
         let bundle = current_app_bundle();
+        let locale = i18n::locale();
         self.update = Some(UpdateStatus::Downloading(ver));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let prepared = cx
                 .background_spawn(async move {
-                    let bundle = bundle.ok_or_else(|| "couldn't locate the app bundle".to_string())?;
-                    let ready = download_and_verify_update()?;
+                    let bundle = bundle.ok_or_else(|| i18n::strings_for(locale).bundle_missing.to_owned())?;
+                    let ready = download_and_verify_update(locale)?;
                     Ok::<_, String>((bundle, ready))
                 })
                 .await;
@@ -912,10 +913,7 @@ impl Folio {
         let bar = match status {
             UpdateStatus::Available(ver) => bar
                 .child(div().child("↑").text_sm())
-                .child(div().flex_1().child(format!(
-                    "Folio {ver} is available (you have v{}).",
-                    env!("CARGO_PKG_VERSION")
-                )))
+                .child(div().flex_1().child(i18n::fmt_update_available(&ver, env!("CARGO_PKG_VERSION"))))
                 .child(
                     div()
                         .id("update-install")
@@ -925,7 +923,7 @@ impl Folio {
                         .bg(rgba(0xffffff33))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(0xffffff55)))
-                        .child("Update")
+                        .child(i18n::s().update)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.start_self_update(cx)),
@@ -948,11 +946,11 @@ impl Folio {
             UpdateStatus::Downloading(ver) => bar.child(div().child("↓").text_sm()).child(
                 div()
                     .flex_1()
-                    .child(format!("Downloading Folio {ver}… the app will relaunch itself.")),
+                    .child(i18n::fmt_downloading_update(&ver)),
             ),
             UpdateStatus::Failed(reason) => bar
                 .child(div().child("⚠").text_sm())
-                .child(div().flex_1().child(format!("Update failed: {reason}.")))
+                .child(div().flex_1().child(i18n::fmt_update_failed(&reason)))
                 .child(
                     div()
                         .id("update-manual")
@@ -962,7 +960,7 @@ impl Folio {
                         .bg(rgba(0xffffff33))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(0xffffff55)))
-                        .child("Download manually")
+                        .child(i18n::s().download_manually)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {

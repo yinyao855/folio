@@ -2,6 +2,7 @@ use std::cell::RefCell;
 
 use gpui::App;
 
+use crate::i18n;
 use crate::config::save_keymap;
 
 // ----- keybindings -----------------------------------------------------------
@@ -215,12 +216,17 @@ impl KeyAction {
         }
     }
 
+    pub(crate) fn category_label(self) -> &'static str {
+        let strings = i18n::s();
+        if self.is_palette() { strings.palette_shortcuts } else { strings.shortcuts }
+    }
+
     /// A fixed (non-rebindable) key that also runs this action, shown under its
     /// label in Settings so it isn't a hidden default.
     pub(crate) fn builtin_hint(self) -> Option<&'static str> {
         match self {
-            KeyAction::MoveToTrash => Some("Also ⌦ (forward delete, fn⌫)"),
-            KeyAction::GoParent => Some("Also ⌫"),
+            KeyAction::MoveToTrash => Some(i18n::s().trash_builtin_hint),
+            KeyAction::GoParent => Some(i18n::s().parent_builtin_hint),
             _ => None,
         }
     }
@@ -228,64 +234,64 @@ impl KeyAction {
     /// Human label shown in Settings.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            KeyAction::CommandPalette => "Command palette",
-            KeyAction::NewTab => "New tab",
-            KeyAction::CloseTab => "Close tab",
-            KeyAction::Find => "Filter current folder",
-            KeyAction::SelectAll => "Select all",
-            KeyAction::NewFile => "New file",
-            KeyAction::NewFolder => "New folder",
-            KeyAction::Rename => "Rename",
-            KeyAction::CopyPath => "Copy path",
-            KeyAction::Duplicate => "Duplicate",
-            KeyAction::MakeAlias => "Make alias",
-            KeyAction::MakeSymlink => "Make symlink (in the other pane when split)",
-            KeyAction::Compress => "Compress",
-            KeyAction::MoveToTrash => "Move to Trash",
-            KeyAction::RevealInFinder => "Reveal in Finder",
-            KeyAction::Open => "Open",
-            KeyAction::Refresh => "Refresh (syncs cloud folders)",
-            KeyAction::SwitchPane => "Switch split pane",
-            KeyAction::Share => "Share…",
-            KeyAction::GetInfo => "Get Info",
-            KeyAction::BatchRename => "Rename selected items…",
-            KeyAction::Undo => "Undo last file operation",
-            KeyAction::Redo => "Redo",
-            KeyAction::ToggleHidden => "Show / hide hidden files",
-            KeyAction::CopyFiles => "Copy files",
-            KeyAction::CutFiles => "Cut files (paste moves them)",
-            KeyAction::PasteFiles => "Paste files",
-            KeyAction::PasteMove => "Move pasted files here",
-            KeyAction::GoParent => "Enclosing folder",
-            KeyAction::OpenNewTab => "Open folder in new tab",
-            KeyAction::Back => "Back",
-            KeyAction::Forward => "Forward",
-            KeyAction::DeletePermanently => "Delete immediately…",
-            KeyAction::ViewList => "View as List",
-            KeyAction::ViewIcons => "View as Icons",
-            KeyAction::ViewColumns => "View as Columns",
-            KeyAction::ViewGallery => "View as Gallery",
-            KeyAction::GoTo => "Go to folder…",
-            KeyAction::GoHome => "Go to Home",
-            KeyAction::GoDesktop => "Go to Desktop",
-            KeyAction::GoDownloads => "Go to Downloads",
-            KeyAction::GoDocuments => "Go to Documents",
-            KeyAction::GoApplications => "Go to Applications",
-            KeyAction::NextTab => "Next tab",
-            KeyAction::PrevTab => "Previous tab",
-            KeyAction::QuickLook => "Quick Look",
-            KeyAction::ShortcutHelp => "Keyboard shortcuts",
-            KeyAction::PreviewScrollUp => "Scroll preview up",
-            KeyAction::PreviewScrollDown => "Scroll preview down",
-            KeyAction::PreviewZoomIn => "Zoom preview in",
-            KeyAction::PreviewZoomOut => "Zoom preview out",
-            KeyAction::PreviewZoomReset => "Zoom preview to fit",
-            KeyAction::PaletteCursorStart => "Palette: cursor to start",
-            KeyAction::PaletteCursorEnd => "Palette: cursor to end",
-            KeyAction::PaletteSelectAll => "Palette: select all",
-            KeyAction::PaletteDeleteToStart => "Palette: delete to start",
-            KeyAction::PaletteHistoryPrev => "Palette: previous history",
-            KeyAction::PaletteHistoryNext => "Palette: next history",
+            KeyAction::CommandPalette => i18n::s().command_palette_action,
+            KeyAction::NewTab => i18n::s().new_tab_action,
+            KeyAction::CloseTab => i18n::s().close_tab_action,
+            KeyAction::Find => i18n::s().filter_current_folder,
+            KeyAction::SelectAll => i18n::s().select_all,
+            KeyAction::NewFile => i18n::s().new_file_action,
+            KeyAction::NewFolder => i18n::s().new_folder_action,
+            KeyAction::Rename => i18n::s().rename,
+            KeyAction::CopyPath => i18n::s().copy_path_action,
+            KeyAction::Duplicate => i18n::s().duplicate,
+            KeyAction::MakeAlias => i18n::s().make_alias_action,
+            KeyAction::MakeSymlink => i18n::s().make_symlink_action,
+            KeyAction::Compress => i18n::s().compress,
+            KeyAction::MoveToTrash => i18n::s().move_to_trash,
+            KeyAction::RevealInFinder => i18n::s().reveal_in_finder,
+            KeyAction::Open => i18n::s().open,
+            KeyAction::Refresh => i18n::s().refresh_action,
+            KeyAction::SwitchPane => i18n::s().switch_pane,
+            KeyAction::Share => i18n::s().share,
+            KeyAction::GetInfo => i18n::s().get_info,
+            KeyAction::BatchRename => i18n::s().batch_rename_action,
+            KeyAction::Undo => i18n::s().undo_action,
+            KeyAction::Redo => i18n::s().redo,
+            KeyAction::ToggleHidden => i18n::s().toggle_hidden,
+            KeyAction::CopyFiles => i18n::s().copy_files,
+            KeyAction::CutFiles => i18n::s().cut_files,
+            KeyAction::PasteFiles => i18n::s().paste_files,
+            KeyAction::PasteMove => i18n::s().move_pasted_files,
+            KeyAction::GoParent => i18n::s().enclosing_folder,
+            KeyAction::OpenNewTab => i18n::s().open_folder_new_tab,
+            KeyAction::Back => i18n::s().back,
+            KeyAction::Forward => i18n::s().forward,
+            KeyAction::DeletePermanently => i18n::s().delete_immediately,
+            KeyAction::ViewList => i18n::s().view_as_list,
+            KeyAction::ViewIcons => i18n::s().view_as_icons,
+            KeyAction::ViewColumns => i18n::s().view_as_columns,
+            KeyAction::ViewGallery => i18n::s().view_as_gallery,
+            KeyAction::GoTo => i18n::s().go_to_folder,
+            KeyAction::GoHome => i18n::s().go_home,
+            KeyAction::GoDesktop => i18n::s().go_desktop,
+            KeyAction::GoDownloads => i18n::s().go_downloads,
+            KeyAction::GoDocuments => i18n::s().go_documents,
+            KeyAction::GoApplications => i18n::s().go_applications,
+            KeyAction::NextTab => i18n::s().next_tab,
+            KeyAction::PrevTab => i18n::s().prev_tab,
+            KeyAction::QuickLook => i18n::s().quick_look,
+            KeyAction::ShortcutHelp => i18n::s().keyboard_shortcuts_action,
+            KeyAction::PreviewScrollUp => i18n::s().preview_scroll_up,
+            KeyAction::PreviewScrollDown => i18n::s().preview_scroll_down,
+            KeyAction::PreviewZoomIn => i18n::s().preview_zoom_in,
+            KeyAction::PreviewZoomOut => i18n::s().preview_zoom_out,
+            KeyAction::PreviewZoomReset => i18n::s().preview_zoom_reset,
+            KeyAction::PaletteCursorStart => i18n::s().palette_cursor_start,
+            KeyAction::PaletteCursorEnd => i18n::s().palette_cursor_end,
+            KeyAction::PaletteSelectAll => i18n::s().palette_select_all,
+            KeyAction::PaletteDeleteToStart => i18n::s().palette_delete_to_start,
+            KeyAction::PaletteHistoryPrev => i18n::s().palette_history_prev,
+            KeyAction::PaletteHistoryNext => i18n::s().palette_history_next,
         }
     }
 
@@ -382,13 +388,13 @@ impl Keymap {
             .filter(|o| *o != a && o.is_palette() == a.is_palette() && self.get(*o) == Some(ks))
             .collect();
         // Keys the browser handles itself (they lose to a binding).
-        const FIXED: &[(&str, &str)] = &[
-            ("space", "Space (preview)"),
-            ("shift-space", "⇧Space (Quick Look)"),
-            ("enter", "↩ (rename / open)"),
-            ("backspace", "⌫ (enclosing folder)"),
-            ("delete", "fn⌫ (Move to Trash)"),
-            ("escape", "Esc (clear selection)"),
+        let fixed_keys = [
+            ("space", i18n::s().fixed_preview),
+            ("shift-space", i18n::s().fixed_quick_look),
+            ("enter", i18n::s().fixed_rename_open),
+            ("backspace", i18n::s().fixed_parent),
+            ("delete", i18n::s().fixed_trash),
+            ("escape", i18n::s().fixed_clear_selection),
             ("up", "↑"),
             ("down", "↓"),
             ("left", "←"),
@@ -398,7 +404,7 @@ impl Keymap {
             ("pageup", "PgUp"),
             ("pagedown", "PgDn"),
         ];
-        let fixed = if a.is_palette() { None } else { FIXED.iter().find(|(k, _)| *k == ks).map(|(_, l)| *l) };
+        let fixed = if a.is_palette() { None } else { fixed_keys.iter().find(|(k, _)| *k == ks).map(|(_, l)| *l) };
         (others, fixed)
     }
 

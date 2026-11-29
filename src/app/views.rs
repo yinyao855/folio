@@ -8,6 +8,7 @@ use gpui::{
     px, rgb, rgba, ScrollWheelEvent, SharedString, uniform_list,
 };
 
+use crate::i18n;
 use crate::fs_listing::{column_entries, folder_size_lookup};
 use crate::keymap::char_byte;
 use crate::macos::{
@@ -138,12 +139,14 @@ impl Folio {
             .child(nav_arrow(
                 ("nav-back", pane),
                 "‹",
+                i18n::s().back,
                 can_back,
                 cx.listener(move |this, _, _, cx| this.go_back(pane, cx)),
             ))
             .child(nav_arrow(
                 ("nav-fwd", pane),
                 "›",
+                i18n::s().forward,
                 can_fwd,
                 cx.listener(move |this, _, _, cx| this.go_forward(pane, cx)),
             ))
@@ -191,7 +194,7 @@ impl Folio {
             .text_color(rgb(t.text_dim))
             .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
             .child("🔍")
-            .tooltip(tip("Search (⌘P)"))
+            .tooltip(tip(i18n::s().search_tooltip))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.active_pane = pane;
                 if !this.palette_open {
@@ -214,7 +217,7 @@ impl Folio {
             .text_color(rgb(t.text_dim))
             .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
             .child("🗀")
-            .tooltip(tip("New Folder (⇧⌘N)"))
+            .tooltip(tip(i18n::s().new_folder_tooltip))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.active_pane = pane;
                 this.new_folder(pane, window, cx);
@@ -234,7 +237,7 @@ impl Folio {
             .when(has_sel, |d| d.text_color(rgb(t.text_dim)))
             .when(!has_sel, |d| d.text_color(Theme::alpha(t.text_dim, 0x66)))
             .child("🗑")
-            .tooltip(tip(if has_sel { "Move to Trash (⌫)" } else { "Move to Trash (select an item first)" }))
+            .tooltip(tip(if has_sel { i18n::s().trash_tooltip } else { i18n::s().trash_select_tooltip }))
             .when(has_sel, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
@@ -257,7 +260,7 @@ impl Folio {
             .when(sort_enabled, |d| d.text_color(rgb(t.text_dim)))
             .when(!sort_enabled, |d| d.text_color(Theme::alpha(t.text_dim, 0x66)))
             .child("⇅")
-            .tooltip(tip(if sort_enabled { "Sort By" } else { "Sort By (not available in Column view)" }))
+            .tooltip(tip(if sort_enabled { i18n::s().sort_by } else { i18n::s().sort_column_tooltip }))
             .when(sort_enabled, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
@@ -287,7 +290,7 @@ impl Folio {
             .when(has_sel, |d| d.text_color(rgb(t.text_dim)))
             .when(!has_sel, |d| d.text_color(Theme::alpha(t.text_dim, 0x66)))
             .child("⇪")
-            .tooltip(tip(if has_sel { "Share… (⇧⌘S)" } else { "Share (select an item first)" }))
+            .tooltip(tip(if has_sel { i18n::s().share_tooltip } else { i18n::s().share_select_tooltip }))
             .when(has_sel, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
@@ -311,10 +314,10 @@ impl Folio {
         let compact = w > 0.0 && w < 640.0;
         let tiny = w > 0.0 && w < 470.0;
         let (cur_glyph, cur_name) = match view {
-            ViewMode::List => ("☰", "List"),
-            ViewMode::Icons => ("▦", "Icons"),
-            ViewMode::Columns => ("▥", "Columns"),
-            ViewMode::Gallery => ("▭", "Gallery"),
+            ViewMode::List => ("☰", i18n::s().list),
+            ViewMode::Icons => ("▦", i18n::s().icons),
+            ViewMode::Columns => ("▥", i18n::s().columns),
+            ViewMode::Gallery => ("▭", i18n::s().gallery),
         };
         let view_menu_btn = div()
             .id(("view-menu", pane))
@@ -331,7 +334,7 @@ impl Folio {
             .hover(|s| s.bg(rgb(t.hover)))
             .child(cur_glyph)
             .child(div().text_xs().text_color(rgb(t.text_dim)).child("▾"))
-            .tooltip(tip(format!("View: {cur_name}")))
+            .tooltip(tip(i18n::fmt_view_tooltip(cur_name)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -352,10 +355,10 @@ impl Folio {
             .when(!tiny, |d| d.child(search_btn))
             .when(compact, |d| d.child(view_menu_btn))
             .when(!compact, |d| {
-                d.child(btn("view-list", "☰", "List view", ViewMode::List, cx))
-                    .child(btn("view-icons", "▦", "Icon view", ViewMode::Icons, cx))
-                    .child(btn("view-columns", "▥", "Column view", ViewMode::Columns, cx))
-                    .child(btn("view-gallery", "▭", "Gallery view", ViewMode::Gallery, cx))
+                d.child(btn("view-list", "☰", i18n::s().list_view, ViewMode::List, cx))
+                    .child(btn("view-icons", "▦", i18n::s().icon_view, ViewMode::Icons, cx))
+                    .child(btn("view-columns", "▥", i18n::s().column_view, ViewMode::Columns, cx))
+                    .child(btn("view-gallery", "▭", i18n::s().gallery_view, ViewMode::Gallery, cx))
             })
             .child(sort_btn)
     }
@@ -516,7 +519,7 @@ impl Folio {
             let active = i == p.active && pane == self.active_pane;
             // A remote tab at its root shows the server name, not "Macintosh HD".
             let label = match &tab.remote {
-                _ if tab.settings => "⚙ Settings".to_string(),
+                _ if tab.settings => i18n::s().settings_with_icon.to_string(),
                 Some(s) if tab.current_dir == Path::new("/") => s.name.clone(),
                 _ => path_label(&tab.current_dir),
             };
@@ -651,7 +654,9 @@ impl Folio {
                 .child(div().flex_1().min_h_0().child(sv))
                 .into_any_element();
         }
-        let view = self.tab(pane).view;
+        let tab = self.tab(pane);
+        let view = tab.view;
+        let empty_folder = !tab.loading && tab.entries.is_empty() && tab.find_query.is_none();
         // Highlight the active pane's border (only meaningful when split).
         let split = self.panes.len() > 1;
         let active = pane == self.active_pane;
@@ -712,6 +717,20 @@ impl Folio {
                     .flex_1()
                     .min_h_0()
                     .child(body)
+                    .when(empty_folder && matches!(view, ViewMode::List | ViewMode::Icons), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(64.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(theme().text_dim))
+                                .child(i18n::s().empty_folder),
+                        )
+                    })
                     .children(self.rename_error_pill(pane))
                     .child(self.render_filter_box(pane, cx)),
             )
@@ -935,7 +954,7 @@ impl Folio {
                                     }
                                     Some(RowRef::Header(k)) => {
                                         let (_, label, count) = &tab.group_marks[k];
-                                        items.push(group_header_row(label, *count, widths).into_any_element());
+                                        items.push(group_header_row(i18n::kind_category_display(label), *count, widths).into_any_element());
                                         continue;
                                     }
                                     None => continue,
@@ -1249,7 +1268,11 @@ impl Folio {
             },
             None => div()
                 .text_color(rgb(t.text_dim))
-                .child("Select an item")
+                .child(if tab.entries.is_empty() {
+                    i18n::s().empty_folder
+                } else {
+                    i18n::s().select_an_item
+                })
                 .into_any_element(),
         };
 
@@ -1443,10 +1466,10 @@ impl Folio {
             .text_color(rgb(theme().text_dim))
             .border_b_1()
             .border_color(rgb(theme().border))
-            .child(header_cell(pane, "Name", w.name, Column::Name, SortKey::Name, ICON_W + 8.0, false, key, asc, cx))
-            .child(header_cell(pane, "Kind", w.kind, Column::Kind, SortKey::Kind, 0.0, false, key, asc, cx))
-            .child(header_cell(pane, "Date Modified", w.date, Column::Date, SortKey::Modified, 0.0, false, key, asc, cx))
-            .child(header_cell(pane, "Size", w.size, Column::Size, SortKey::Size, 0.0, true, key, asc, cx))
+            .child(header_cell(pane, Column::Name.label(), w.name, Column::Name, SortKey::Name, ICON_W + 8.0, false, key, asc, cx))
+            .child(header_cell(pane, Column::Kind.label(), w.kind, Column::Kind, SortKey::Kind, 0.0, false, key, asc, cx))
+            .child(header_cell(pane, Column::Date.label(), w.date, Column::Date, SortKey::Modified, 0.0, false, key, asc, cx))
+            .child(header_cell(pane, Column::Size.label(), w.size, Column::Size, SortKey::Size, 0.0, true, key, asc, cx))
             // Slack space after the last column.
             .child(div().flex_1())
     }

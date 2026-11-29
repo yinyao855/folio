@@ -524,15 +524,16 @@ pub(crate) fn installed_terminals() -> Vec<(&'static str, PathBuf)> {
 }
 
 /// Applications that can open `path`, via LaunchServices (Finder's "Open With").
-pub(crate) fn apps_for_file(path: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn apps_for_file(path: &Path) -> Vec<(String, PathBuf, bool)> {
     let Some(s) = path.to_str() else {
         return Vec::new();
     };
     let ns = NSString::from_str(s);
     let url = NSURL::fileURLWithPath(&ns);
     let ws = NSWorkspace::sharedWorkspace();
+    let default_path = ws.URLForApplicationToOpenURL(&url).and_then(|app| app.path());
     let arr = ws.URLsForApplicationsToOpenURL(&url);
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for i in 0..arr.count() {
         let u = arr.objectAtIndex(i);
@@ -543,7 +544,8 @@ pub(crate) fn apps_for_file(path: &Path) -> Vec<(String, PathBuf)> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if !name.is_empty() && seen.insert(name.clone()) {
-                out.push((name, pb));
+                let is_default = default_path.as_deref() == Some(&*p);
+                out.push((name, pb, is_default));
             }
         }
         if out.len() >= 16 {
@@ -697,16 +699,10 @@ pub(crate) fn ensure_base_icons() {
 }
 
 /// The favorite/location shortcuts shown at the top of the sidebar. Each is
-/// `(label, slug)`; the slug both names the cache key (`fav:<slug>`) and the
+/// slug names both the cache key (`fav:<slug>`) and the
 /// pack override file (`<slug>.png`). The real path is resolved by [`fav_path`].
-pub(crate) const SIDEBAR_FAVORITES: &[(&str, &str)] = &[
-    ("Applications", "applications"),
-    ("Desktop", "desktop"),
-    ("Documents", "documents"),
-    ("Downloads", "downloads"),
-    ("Pictures", "pictures"),
-    ("Music", "music"),
-    ("Movies", "movies"),
+pub(crate) const SIDEBAR_FAVORITES: &[&str] = &[
+    "applications", "desktop", "documents", "downloads", "pictures", "music", "movies",
 ];
 
 /// The path a favorite/location slug points at (used for navigation and to fetch
@@ -736,7 +732,7 @@ pub(crate) fn fav_key(slug: &str) -> String {
 /// at startup and on icon-pack changes. A pack override (`<slug>.png`) wins;
 /// otherwise we use the real macOS special-folder icon for that path.
 pub(crate) fn ensure_sidebar_icons() {
-    let mut slugs: Vec<&str> = SIDEBAR_FAVORITES.iter().map(|(_, s)| *s).collect();
+    let mut slugs: Vec<&str> = SIDEBAR_FAVORITES.to_vec();
     slugs.push("home");
     slugs.push("computer");
     for slug in slugs {

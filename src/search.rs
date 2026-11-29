@@ -13,6 +13,7 @@ use nucleo_matcher::{Config as MatchConfig, Matcher, Utf32Str, Utf32String};
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use rayon::prelude::*;
 
+use crate::i18n;
 use crate::config::{config_file, home_dir};
 use crate::model::{Action, display_path, PaletteItem};
 
@@ -411,14 +412,14 @@ pub(crate) fn find_score(q: &str, name: &str) -> Option<i32> {
 pub(crate) fn command_matches(q: &str) -> Vec<PaletteItem> {
     let ql = q.to_lowercase();
     let mut out = Vec::new();
-    let aliases = ["settings", "preferences", "config"];
+    let aliases = ["settings", "preferences", "config", i18n::s().settings];
     let hit = aliases
         .iter()
         .any(|a| a.starts_with(&ql) || dice(&ql, a) >= 0.6);
     if hit {
         out.push(PaletteItem {
-            title: "Settings".to_string(),
-            subtitle: "Open Folio settings".to_string(),
+            title: i18n::s().settings.to_string(),
+            subtitle: i18n::s().open_folio_settings.to_string(),
             action: Action::OpenSettings,
             is_dir: false,
             title_hl: Vec::new(),

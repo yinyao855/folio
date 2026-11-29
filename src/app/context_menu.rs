@@ -7,6 +7,7 @@ use gpui::{
     point, prelude::*, px, rgb, rgba, Window,
 };
 
+use crate::i18n;
 use crate::fs_ops::{archive_suffix, is_image, is_pdf};
 use crate::keymap::{KeyAction, keymap, pretty_keystroke};
 use crate::macos::{
@@ -207,18 +208,18 @@ impl Folio {
             .collect();
         rows.extend(
             [
-                ("Move the selection", "↑ ↓ ← →"),
-                ("Extend the selection", "⇧ + arrows"),
-                ("First / last item", "Home / End"),
-                ("Page up / down", "PgUp / PgDn"),
-                ("Show / hide the preview", "Space"),
-                ("System Quick Look", "⇧Space"),
-                if prefs().enter_opens { ("Open the selection", "↩") } else { ("Rename", "↩") },
-                ("Enclosing folder", "⌫"),
-                ("Move to Trash", "fn ⌫"),
-                ("Clear the selection", "Esc"),
-                ("Filter this folder", "type any letter"),
-                ("Palette actions for a result", "⌘K (in the palette)"),
+                (i18n::s().move_selection, "↑ ↓ ← →"),
+                (i18n::s().extend_selection, i18n::s().shift_arrows),
+                (i18n::s().first_last_item, "Home / End"),
+                (i18n::s().page_up_down, "PgUp / PgDn"),
+                (i18n::s().toggle_preview, i18n::s().space_key),
+                (i18n::s().system_quick_look, i18n::s().shift_space_key),
+                if prefs().enter_opens { (i18n::s().open_selection, "↩") } else { (i18n::s().rename, "↩") },
+                (i18n::s().enclosing_folder, "⌫"),
+                (i18n::s().move_to_trash, "fn ⌫"),
+                (i18n::s().clear_selection, "Esc"),
+                (i18n::s().filter_this_folder, i18n::s().type_any_letter),
+                (i18n::s().palette_result_actions, i18n::s().palette_result_keys),
             ]
             .iter()
             .map(|(a, k)| (a.to_string(), k.to_string())),
@@ -275,8 +276,8 @@ impl Folio {
                     div()
                         .flex()
                         .items_center()
-                        .child(div().flex_1().text_color(rgb(t.text)).font_weight(FontWeight::SEMIBOLD).child("Keyboard Shortcuts"))
-                        .child(div().text_xs().text_color(rgb(t.text_dim)).child("Rebind in Settings · F1 / Esc to close")),
+                        .child(div().flex_1().text_color(rgb(t.text)).font_weight(FontWeight::SEMIBOLD).child(i18n::s().shortcut_help))
+                        .child(div().text_xs().text_color(rgb(t.text_dim)).child(i18n::s().shortcut_help_hint)),
                 )
                 .child(
                     div()
@@ -289,7 +290,7 @@ impl Folio {
                         .border_1()
                         .border_color(rgb(t.border_strong))
                         .text_color(rgb(if q.is_empty() { t.text_dim } else { t.text }))
-                        .child(if q.is_empty() { "Type to filter…".to_string() } else { q.clone() }),
+                        .child(if q.is_empty() { i18n::s().type_to_filter.to_string() } else { q.clone() }),
                 )
                 .child(list),
         )
@@ -318,7 +319,7 @@ impl Folio {
             // --- open / preview ---
             {
                 let ts = targets.clone();
-                let label = if many { format!("Open {n} Items") } else { "Open".to_string() };
+                let label = if many { i18n::fmt_open_items(n) } else { i18n::s().open.to_string() };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
                     if ts.len() == 1 {
@@ -333,13 +334,13 @@ impl Folio {
             }
             if !many {
                 nodes.push(MenuNode::Sub {
-                    label: "Open With".into(),
+                    label: i18n::s().open_with.into(),
                     items: self.open_with_nodes(&path),
                 });
             }
             {
                 let ts = targets.clone();
-                let label = if many { format!("Quick Look {n} Items") } else { "Quick Look".to_string() };
+                let label = if many { i18n::fmt_quick_look_items(n) } else { i18n::s().quick_look.to_string() };
                 nodes.push(mi_hint(label, "␣", move |this, _, cx| {
                     this.close_context_menu(cx);
                     quick_look_paths(&ts);
@@ -354,14 +355,14 @@ impl Folio {
                 if let (Some(kind), true) = (cloud_kind(&path), cloudctl_path().is_some()) {
                     if is_dir {
                         let p = path.clone();
-                        nodes.push(mi("Sync Now", move |this, _, cx| {
+                        nodes.push(mi(i18n::s().sync_now, move |this, _, cx| {
                             this.cloud_sync(pane, p.clone(), cx);
                         }));
                     }
                     let has_online = collect_cloud_files(&path, true, 1).len() == 1;
                     let has_local = collect_cloud_files(&path, false, 1).len() == 1;
                     if has_online {
-                        let label = if is_dir { "Download Contents" } else { "Download Now" };
+                        let label = if is_dir { i18n::s().download_contents } else { i18n::s().download_now };
                         let p = path.clone();
                         nodes.push(mi(label, move |this, _, cx| {
                             this.cloud_download(pane, p.clone(), cx);
@@ -369,7 +370,7 @@ impl Folio {
                     }
                     // Eviction is iCloud-only here (third-party is provider-driven).
                     if has_local && kind == CloudKind::ICloud {
-                        let label = if is_dir { "Free Up Space in Folder" } else { "Free Up Space" };
+                        let label = if is_dir { i18n::s().free_up_folder_space } else { i18n::s().free_up_space };
                         let p = path.clone();
                         nodes.push(mi(label, move |this, _, cx| {
                             this.cloud_evict(pane, p.clone(), cx);
@@ -380,14 +381,14 @@ impl Folio {
                 // place, app bundles reveal their contents.
                 if archive_suffix(&path).is_some() {
                     let p = path.clone();
-                    nodes.push(mi("Extract Here", move |this, _, cx| {
+                    nodes.push(mi(i18n::s().extract_here, move |this, _, cx| {
                         this.close_context_menu(cx);
                         this.extract_archive(pane, p.clone(), cx);
                     }));
                 }
                 if is_dir && path.extension().is_some_and(|e| e == "app") {
                     let p = path.clone();
-                    nodes.push(mi("Show Package Contents", move |this, _, cx| {
+                    nodes.push(mi(i18n::s().show_package_contents, move |this, _, cx| {
                         this.close_context_menu(cx);
                         this.navigate_in(pane, p.clone(), cx);
                     }));
@@ -419,7 +420,7 @@ impl Folio {
             // --- clipboard ---
             {
                 let ts = targets.clone();
-                let label = if many { format!("Copy {n} Items") } else { "Copy".to_string() };
+                let label = if many { i18n::fmt_copy_items(n) } else { i18n::s().copy.to_string() };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
                     copy_files_to_pasteboard(&ts);
@@ -427,7 +428,7 @@ impl Folio {
             }
             {
                 let ts = targets.clone();
-                let label = if many { "Copy Paths" } else { "Copy Path" };
+                let label = if many { i18n::s().copy_paths } else { i18n::s().copy_path };
                 nodes.push(mi(label, move |this, _, cx| {
                     let text = ts
                         .iter()
@@ -440,11 +441,7 @@ impl Folio {
             }
             if !many && is_dir && paste_n > 0 {
                 let d = path.clone();
-                let label = if paste_n == 1 {
-                    "Paste 1 Item Into Folder".to_string()
-                } else {
-                    format!("Paste {paste_n} Items Into Folder")
-                };
+                let label = i18n::fmt_paste_label(paste_n, true);
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
                     this.paste_into(pane, d.clone(), cx);
@@ -455,14 +452,14 @@ impl Folio {
             // --- file ops ---
             if !many {
                 let p = path.clone();
-                nodes.push(mi_hint("Rename", rename_hint(), move |this, window, cx| {
+                nodes.push(mi_hint(i18n::s().rename, rename_hint(), move |this, window, cx| {
                     this.close_context_menu(cx);
                     this.begin_rename(pane, p.clone(), window, cx);
                 }));
             }
             {
                 let ts = targets.clone();
-                let label = if many { format!("Duplicate {n} Items") } else { "Duplicate".to_string() };
+                let label = if many { i18n::fmt_duplicate_items(n) } else { i18n::s().duplicate.to_string() };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
                     for p in &ts {
@@ -472,7 +469,7 @@ impl Folio {
             }
             if !many {
                 let p = path.clone();
-                nodes.push(mi("Make Alias", move |this, _, cx| {
+                nodes.push(mi(i18n::s().make_alias, move |this, _, cx| {
                     this.close_context_menu(cx);
                     this.make_alias(pane, p.clone(), cx);
                 }));
@@ -480,10 +477,10 @@ impl Folio {
             if self.tab(pane).remote.is_none() {
                 let ts = targets.clone();
                 let label = match (self.symlink_dest(pane).is_some(), many) {
-                    (true, false) => "Make Symlink in Other Pane".to_string(),
-                    (true, true) => format!("Make {n} Symlinks in Other Pane"),
-                    (false, false) => "Make Symlink".to_string(),
-                    (false, true) => format!("Make {n} Symlinks"),
+                    (true, false) => i18n::s().make_symlink_other_pane.to_string(),
+                    (true, true) => i18n::fmt_symlinks_other_pane(n),
+                    (false, false) => i18n::s().make_symlink.to_string(),
+                    (false, true) => i18n::fmt_symlinks(n),
                 };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
@@ -492,7 +489,7 @@ impl Folio {
             }
             {
                 let ts = targets.clone();
-                let label = if many { format!("Compress {n} Items") } else { "Compress".to_string() };
+                let label = if many { i18n::fmt_compress_items(n) } else { i18n::s().compress.to_string() };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
                     this.compress_targets(pane, ts.clone(), cx);
@@ -502,7 +499,7 @@ impl Folio {
                 // The native share popover (AirDrop, Messages, Mail, Notes, …),
                 // anchored where the menu was opened — same as Finder's Share….
                 let ts = targets.clone();
-                nodes.push(mi("Share…", move |this, window, cx| {
+                nodes.push(mi(i18n::s().share, move |this, window, cx| {
                     let at = this.context_menu.as_ref().map(|m| (m.x, m.y)).unwrap_or_default();
                     this.close_context_menu(cx);
                     if let Some(view) = ns_view_ptr(window) {
@@ -512,12 +509,12 @@ impl Folio {
             }
             if !many {
                 let p = path.clone();
-                nodes.push(mi("Get Info", move |this, _, cx| {
+                nodes.push(mi(i18n::s().get_info, move |this, _, cx| {
                     this.open_get_info(p.clone(), cx);
                 }));
             } else {
                 let ts = targets.clone();
-                nodes.push(mi(format!("Rename {n} Items…"), move |this, window, cx| {
+                nodes.push(mi(i18n::fmt_rename_items(n), move |this, window, cx| {
                     this.open_batch_rename(pane, ts.clone(), window, cx);
                 }));
             }
@@ -529,12 +526,12 @@ impl Folio {
                     let dest = other_tab.current_dir.clone();
                     let where_ = path_label(&dest);
                     let (ts, d) = (targets.clone(), dest.clone());
-                    nodes.push(mi(format!("Copy to “{where_}”"), move |this, _, cx| {
+                    nodes.push(mi(i18n::fmt_copy_to(&where_), move |this, _, cx| {
                         this.close_context_menu(cx);
                         this.copy_items(d.clone(), ts.clone(), cx);
                     }));
                     let (ts, d) = (targets.clone(), dest);
-                    nodes.push(mi(format!("Move to “{where_}”"), move |this, _, cx| {
+                    nodes.push(mi(i18n::fmt_move_to(&where_), move |this, _, cx| {
                         this.close_context_menu(cx);
                         this.move_items(d.clone(), ts.clone(), cx);
                     }));
@@ -542,13 +539,13 @@ impl Folio {
             }
             if !many {
                 let p = path.clone();
-                nodes.push(mi("Reveal in Finder", move |this, _, cx| {
+                nodes.push(mi(i18n::s().reveal_in_finder, move |this, _, cx| {
                     this.close_context_menu(cx);
                     let _ = Command::new("open").arg("-R").arg(&p).spawn();
                 }));
                 let p = path.clone();
                 let already = self.bookmarks.iter().any(|b| b == &p);
-                let label = if already { "Remove Bookmark" } else { "Add to Bookmarks" };
+                let label = if already { i18n::s().remove_bookmark } else { i18n::s().add_to_bookmarks };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
                     if already {
@@ -560,7 +557,7 @@ impl Folio {
                 // "Add to Group ▸" (only when groups are enabled and exist).
                 if prefs().groups_enabled && !self.groups.is_empty() {
                     nodes.push(MenuNode::Sub {
-                        label: "Add to Group".into(),
+                        label: i18n::s().add_to_group.into(),
                         items: self.add_to_group_nodes(&path),
                     });
                 }
@@ -569,16 +566,16 @@ impl Folio {
 
             // --- tags / actions ---
             nodes.push(MenuNode::Sub {
-                label: "Tags".into(),
+                label: i18n::s().tags.into(),
                 items: self.tags_nodes(pane, &targets),
             });
             if !many {
                 nodes.push(MenuNode::Sub {
-                    label: "Quick Actions".into(),
+                    label: i18n::s().quick_actions.into(),
                     items: self.quick_actions_nodes(pane, &path),
                 });
                 nodes.push(MenuNode::Sub {
-                    label: "Services".into(),
+                    label: i18n::s().services.into(),
                     items: self.services_nodes(&path, is_dir),
                 });
             }
@@ -587,7 +584,7 @@ impl Folio {
             // --- destructive, at the bottom like Finder ---
             {
                 let ts = targets.clone();
-                let label = if many { format!("Move {n} Items to Trash") } else { "Move to Trash".to_string() };
+                let label = if many { i18n::fmt_trash_items(n) } else { i18n::s().move_to_trash.to_string() };
                 nodes.push(mi_danger(label, Some("⌫"), move |this, _, cx| {
                     this.close_context_menu(cx);
                     this.trash_items(pane, &ts, cx);
@@ -595,7 +592,7 @@ impl Folio {
             }
             push_menu_sep(&mut nodes);
         } else if paste_n > 0 {
-            let label = if paste_n == 1 { "Paste 1 Item".to_string() } else { format!("Paste {paste_n} Items") };
+            let label = i18n::fmt_paste_label(paste_n, false);
             nodes.push(mi(label, move |this, _, cx| {
                 this.close_context_menu(cx);
                 let dir = this.tab(pane).current_dir.clone();
@@ -607,18 +604,18 @@ impl Folio {
         if on_background {
             let dir = self.tab(pane).current_dir.clone();
             if cloud_kind(&dir).is_some() && cloudctl_path().is_some() {
-                let label = format!("Sync Now with {}", cloud_provider_name(&dir));
+                let label = i18n::fmt_sync_with(&cloud_provider_name(&dir));
                 nodes.push(mi(label, move |this, _, cx| {
                     this.cloud_sync(pane, dir.clone(), cx);
                 }));
                 push_menu_sep(&mut nodes);
             }
         }
-        nodes.push(mi("New Folder", move |this, window, cx| {
+        nodes.push(mi(i18n::s().new_folder, move |this, window, cx| {
             this.close_context_menu(cx);
             this.new_folder(pane, window, cx);
         }));
-        nodes.push(mi("New File", move |this, window, cx| {
+        nodes.push(mi(i18n::s().new_file, move |this, window, cx| {
             this.close_context_menu(cx);
             this.new_file(pane, window, cx);
         }));
@@ -631,32 +628,32 @@ impl Folio {
         let mut nodes: Vec<MenuNode> = Vec::new();
         if let Some((path, is_dir)) = target {
             let p = path.clone();
-            let label = if is_dir { "Open" } else { "Open (Download)" };
+            let label = if is_dir { i18n::s().open } else { i18n::s().open_download };
             nodes.push(mi(label, move |this, _, cx| {
                 this.close_context_menu(cx);
                 this.open_path(pane, p.clone(), is_dir, cx);
             }));
             if !is_dir {
                 let p = path.clone();
-                nodes.push(mi("Download to Downloads", move |this, _, cx| {
+                nodes.push(mi(i18n::s().download_to_downloads, move |this, _, cx| {
                     this.close_context_menu(cx);
                     this.download_remote(pane, p.clone(), None, false, cx);
                 }));
             }
             nodes.push(MenuNode::Sep);
             let p = path.clone();
-            nodes.push(mi_hint("Rename", rename_hint(), move |this, window, cx| {
+            nodes.push(mi_hint(i18n::s().rename, rename_hint(), move |this, window, cx| {
                 this.close_context_menu(cx);
                 this.begin_rename(pane, p.clone(), window, cx);
             }));
             let p = path.clone();
-            nodes.push(mi("Copy Path", move |this, _, cx| {
+            nodes.push(mi(i18n::s().copy_path, move |this, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.to_string_lossy().into_owned()));
                 this.close_context_menu(cx);
             }));
             nodes.push(MenuNode::Sep);
             let p = path.clone();
-            nodes.push(mi_danger("Delete from Server", Some("⌫"), move |this, _, cx| {
+            nodes.push(mi_danger(i18n::s().delete_from_server, Some("⌫"), move |this, _, cx| {
                 this.close_context_menu(cx);
                 this.confirm_delete = Some((pane, vec![p.clone()]));
                 this.delete_permanent = false;
@@ -664,11 +661,11 @@ impl Folio {
             }));
             nodes.push(MenuNode::Sep);
         }
-        nodes.push(mi("New Folder", move |this, window, cx| {
+        nodes.push(mi(i18n::s().new_folder, move |this, window, cx| {
             this.close_context_menu(cx);
             this.new_folder(pane, window, cx);
         }));
-        nodes.push(mi("New File", move |this, window, cx| {
+        nodes.push(mi(i18n::s().new_file, move |this, window, cx| {
             this.close_context_menu(cx);
             this.new_file(pane, window, cx);
         }));
@@ -679,12 +676,12 @@ impl Folio {
     fn open_with_nodes(&self, path: &Path) -> Vec<MenuNode> {
         let apps = apps_for_file(path);
         if apps.is_empty() {
-            return vec![MenuNode::Disabled("No applications".into())];
+            return vec![MenuNode::Disabled(i18n::s().no_applications.into())];
         }
         apps.into_iter()
-            .map(|(name, app)| {
+            .map(|(name, app, is_default)| {
                 let p = path.to_path_buf();
-                mi(name, move |this, _, cx| {
+                mi(i18n::fmt_open_with_default(&name, is_default), move |this, _, cx| {
                     this.open_with(&app, &p, cx);
                 })
             })
@@ -694,7 +691,7 @@ impl Folio {
     /// "Add to Group" flyout — one row per group, ✓ when already a member.
     fn add_to_group_nodes(&self, path: &Path) -> Vec<MenuNode> {
         if self.groups.is_empty() {
-            return vec![MenuNode::Disabled("No groups".into())];
+            return vec![MenuNode::Disabled(i18n::s().no_groups.into())];
         }
         self.groups
             .iter()
@@ -713,17 +710,17 @@ impl Folio {
     /// "Tags" flyout — Finder color labels, applied to the whole selection.
     fn tags_nodes(&self, pane: usize, targets: &[PathBuf]) -> Vec<MenuNode> {
         // (name, color dot, Finder label index)
-        const TAGS: &[(&str, u32, u8)] = &[
-            ("None", 0x6b6b73, 0),
-            ("Red", 0xff5f57, 6),
-            ("Orange", 0xff9f0a, 7),
-            ("Yellow", 0xffd60a, 5),
-            ("Green", 0x34c759, 2),
-            ("Blue", 0x0a84ff, 4),
-            ("Purple", 0xbf5af0, 3),
-            ("Gray", 0x8e8e93, 1),
+        let tags: &[(&str, u32, u8)] = &[
+            (i18n::s().none, 0x6b6b73, 0),
+            (i18n::s().red, 0xff5f57, 6),
+            (i18n::s().orange, 0xff9f0a, 7),
+            (i18n::s().yellow, 0xffd60a, 5),
+            (i18n::s().green, 0x34c759, 2),
+            (i18n::s().blue, 0x0a84ff, 4),
+            (i18n::s().purple, 0xbf5af0, 3),
+            (i18n::s().gray, 0x8e8e93, 1),
         ];
-        TAGS.iter()
+        tags.iter()
             .map(|&(name, color, label)| {
                 let ts = targets.to_vec();
                 mi_dot(name, color, move |this, _, cx| {
@@ -743,31 +740,31 @@ impl Folio {
 
         if img {
             let p = path.to_path_buf();
-            items.push(mi("Rotate Left", move |this, _, cx| {
+            items.push(mi(i18n::s().rotate_left, move |this, _, cx| {
                 this.rotate_image(pane, p.clone(), -90, cx);
             }));
             let p = path.to_path_buf();
-            items.push(mi("Rotate Right", move |this, _, cx| {
+            items.push(mi(i18n::s().rotate_right, move |this, _, cx| {
                 this.rotate_image(pane, p.clone(), 90, cx);
             }));
         }
         if img || pdf {
             let p = path.to_path_buf();
-            items.push(mi("Markup", move |this, _, cx| {
+            items.push(mi(i18n::s().markup, move |this, _, cx| {
                 this.close_context_menu(cx);
                 let _ = Command::new("open").arg("-a").arg("Preview").arg(&p).spawn();
             }));
         }
         if img {
             let p = path.to_path_buf();
-            items.push(mi("Create PDF", move |this, _, cx| {
+            items.push(mi(i18n::s().create_pdf, move |this, _, cx| {
                 this.convert_image(pane, p.clone(), "pdf", "pdf", cx);
             }));
             // Convert Image to … (sips formats).
             for (label, fmt, ext) in [
-                ("Convert to JPEG", "jpeg", "jpg"),
-                ("Convert to PNG", "png", "png"),
-                ("Convert to HEIC", "heic", "heic"),
+                (i18n::s().convert_jpeg, "jpeg", "jpg"),
+                (i18n::s().convert_png, "png", "png"),
+                (i18n::s().convert_heic, "heic", "heic"),
             ] {
                 let (fmt, ext) = (fmt.to_string(), ext.to_string());
                 let p = path.to_path_buf();
@@ -778,13 +775,13 @@ impl Folio {
             // Remove Background (native Vision helper, if compiled in).
             if removebg_path().is_some() {
                 let p = path.to_path_buf();
-                items.push(mi("Remove Background", move |this, _, cx| {
+                items.push(mi(i18n::s().remove_background, move |this, _, cx| {
                     this.remove_background(pane, p.clone(), cx);
                 }));
             }
         }
         if items.is_empty() {
-            items.push(MenuNode::Disabled("No quick actions".into()));
+            items.push(MenuNode::Disabled(i18n::s().no_quick_actions.into()));
         }
         items
     }
@@ -794,7 +791,7 @@ impl Folio {
         let mut items: Vec<MenuNode> = Vec::new();
         if is_image(path) {
             let p = path.to_path_buf();
-            items.push(mi("Set Desktop Picture", move |this, _, cx| {
+            items.push(mi(i18n::s().desktop_picture, move |this, _, cx| {
                 this.set_desktop_picture(p.clone(), cx);
             }));
         }
@@ -806,13 +803,13 @@ impl Folio {
         };
         for (name, app) in installed_terminals() {
             let d = dir.clone();
-            items.push(mi(format!("Open in {name}"), move |this, _, cx| {
+            items.push(mi(i18n::fmt_open_in(name), move |this, _, cx| {
                 this.close_context_menu(cx);
                 let _ = Command::new("open").arg("-a").arg(&app).arg(&d).spawn();
             }));
         }
         if items.is_empty() {
-            items.push(MenuNode::Disabled("No services".into()));
+            items.push(MenuNode::Disabled(i18n::s().no_services.into()));
         }
         items
     }
@@ -1065,7 +1062,7 @@ impl Folio {
                         .text_color(rgb(t.accent))
                         .child(if grouped { "✓" } else { " " }),
                 )
-                .child("Group by Kind")
+                .child(i18n::s().group_by_kind)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.sort_menu = None;
                     this.toggle_group_by_kind(cx);
@@ -1108,11 +1105,10 @@ impl Folio {
         let t = theme();
         let (_, paths) = self.confirm_delete.as_ref().expect("only when open");
         let permanent = self.delete_permanent;
-        let what = if paths.len() == 1 { format!("“{}”", path_label(&paths[0])) } else { format!("{} items", paths.len()) };
-        let msg = if permanent {
-            format!("Delete {what} immediately?")
+        let msg = if let [path] = paths.as_slice() {
+            i18n::fmt_delete_confirm_name(permanent, &path_label(path))
         } else {
-            format!("Move {what} to the Trash?")
+            i18n::fmt_delete_confirm_title(permanent, paths.len())
         };
 
         div()
@@ -1149,9 +1145,9 @@ impl Folio {
                             .text_xs()
                             .text_color(rgb(t.text_muted))
                             .child(if permanent {
-                                "This can’t be undone — they won’t go to the Trash."
+                                i18n::s().delete_irreversible
                             } else {
-                                "They can be recovered from the Trash."
+                                i18n::s().delete_recoverable
                             }),
                     )
                     .child(
@@ -1169,7 +1165,7 @@ impl Folio {
                                     .text_color(rgb(t.text))
                                     .bg(rgb(t.hover))
                                     .hover(|s| s.bg(rgb(t.selected)))
-                                    .child("Cancel")
+                                    .child(i18n::s().cancel)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.confirm_delete = None;
                                         cx.notify();
@@ -1185,7 +1181,7 @@ impl Folio {
                                     .text_color(rgb(0xffffff))
                                     .bg(rgb(0xd9544f))
                                     .hover(|s| s.bg(rgb(0xc6433e)))
-                                    .child(if permanent { "Delete" } else { "Move to Trash" })
+                                    .child(if permanent { i18n::s().delete } else { i18n::s().move_to_trash })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.perform_delete(cx);
                                     })),
@@ -1208,10 +1204,10 @@ impl Folio {
         self.active_pane = pane;
         let cur = self.tab(pane).view;
         let nodes = [
-            (ViewMode::List, "as List"),
-            (ViewMode::Icons, "as Icons"),
-            (ViewMode::Columns, "as Columns"),
-            (ViewMode::Gallery, "as Gallery"),
+            (ViewMode::List, i18n::s().as_list),
+            (ViewMode::Icons, i18n::s().as_icons),
+            (ViewMode::Columns, i18n::s().as_columns),
+            (ViewMode::Gallery, i18n::s().as_gallery),
         ]
         .into_iter()
         .map(|(mode, label)| {

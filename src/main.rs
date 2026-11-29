@@ -12,6 +12,7 @@ mod app;
 mod config;
 mod fs_listing;
 mod fs_ops;
+mod i18n;
 mod keymap;
 mod macos;
 mod model;
@@ -95,6 +96,53 @@ actions!(
 thread_local! {
     /// The main window's view, so the app-level ⌘, can open Settings in it.
     static MAIN_VIEW: RefCell<Option<gpui::WeakEntity<Folio>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn refresh_app_menus(cx: &mut App) {
+    let strings = i18n::s();
+    cx.set_menus(vec![
+        Menu {
+            name: strings.folio.into(),
+            items: vec![
+                MenuItem::action(strings.settings_menu, OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action(strings.quit_folio, Quit),
+            ],
+        },
+        Menu {
+            name: strings.file_menu.into(),
+            items: vec![
+                MenuItem::action(strings.new_tab, NewTab),
+                MenuItem::action(strings.new_folder, NewFolder),
+                MenuItem::separator(),
+                MenuItem::action(strings.close_tab, CloseTab),
+                MenuItem::action(strings.move_to_trash, MoveToTrash),
+            ],
+        },
+        Menu {
+            name: strings.view_menu.into(),
+            items: vec![
+                MenuItem::action(strings.as_list, ViewList),
+                MenuItem::action(strings.as_icons, ViewIcons),
+                MenuItem::action(strings.as_columns, ViewColumns),
+                MenuItem::action(strings.as_gallery, ViewGallery),
+                MenuItem::separator(),
+                MenuItem::action(strings.toggle_sidebar, ToggleSidebar),
+                MenuItem::action(strings.search_menu, FocusSearch),
+            ],
+        },
+        Menu {
+            name: strings.go_menu.into(),
+            items: vec![
+                MenuItem::action(strings.back, GoBack),
+                MenuItem::action(strings.forward, GoForward),
+                MenuItem::separator(),
+                MenuItem::action(strings.home, GoHome),
+                MenuItem::action(strings.applications, GoApplications),
+                MenuItem::action(strings.computer, GoComputer),
+            ],
+        },
+    ]);
 }
 
 fn main() {
@@ -487,49 +535,7 @@ fn main() {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
-        cx.set_menus(vec![
-            Menu {
-                name: "Folio".into(),
-                items: vec![
-                    MenuItem::action("Settings…", OpenSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Folio", Quit),
-                ],
-            },
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("New Tab", NewTab),
-                    MenuItem::action("New Folder", NewFolder),
-                    MenuItem::separator(),
-                    MenuItem::action("Close Tab", CloseTab),
-                    MenuItem::action("Move to Trash", MoveToTrash),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("as List", ViewList),
-                    MenuItem::action("as Icons", ViewIcons),
-                    MenuItem::action("as Columns", ViewColumns),
-                    MenuItem::action("as Gallery", ViewGallery),
-                    MenuItem::separator(),
-                    MenuItem::action("Hide/Show Sidebar", ToggleSidebar),
-                    MenuItem::action("Search…", FocusSearch),
-                ],
-            },
-            Menu {
-                name: "Go".into(),
-                items: vec![
-                    MenuItem::action("Back", GoBack),
-                    MenuItem::action("Forward", GoForward),
-                    MenuItem::separator(),
-                    MenuItem::action("Home", GoHome),
-                    MenuItem::action("Applications", GoApplications),
-                    MenuItem::action("Computer", GoComputer),
-                ],
-            },
-        ]);
+        refresh_app_menus(cx);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.on_action(|_: &OpenSettings, cx: &mut App| open_settings(cx));
 
@@ -631,7 +637,7 @@ fn set_default_folder_app(on: bool) -> Result<(), String> {
             &*id as *const NSString as *const std::ffi::c_void,
         )
     };
-    if status == 0 { Ok(()) } else { Err(format!("macOS refused the change (error {status})")) }
+    if status == 0 { Ok(()) } else { Err(i18n::fmt_default_app_refused(status)) }
 }
 
 /// Open the main explorer window.

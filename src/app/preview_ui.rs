@@ -9,6 +9,7 @@ use gpui::{
     StyledText, uniform_list, UniformListScrollHandle,
 };
 
+use crate::i18n;
 use crate::fs_listing::{fingerprint, info_cache_insert};
 use crate::fs_ops::{is_image, is_pdf};
 use crate::macos::{icon_element_sized, ns_view_ptr};
@@ -16,7 +17,7 @@ use crate::model::{items_label, path_label, RENAME_ERR_COLOR, ViewMode};
 use crate::prefs::{apply_prefs, prefs};
 use crate::preview::{
     build_preview, build_preview_content, cache_pdf_page, cache_preview, cached_pdf_meta,
-    cached_pdf_page, cached_preview, gather_info, img_el, insert_pdf_page, lookup_info,
+    cached_pdf_page, cached_preview, gather_info, img_el, insert_pdf_page, lookup_info, MediaField,
     lookup_pdf_count, lookup_pdf_page, lookup_preview, media_kind, media_show, PDF_COUNT_CACHE,
     PDF_INFLIGHT, PDF_META, pdf_meta, PDF_VIEW_W, pdf_width_bucket, PdfMeta, PREVIEW_CACHE,
     preview_frame, preview_note, PREVIEW_PENDING, preview_placeholder, preview_stamp,
@@ -296,11 +297,11 @@ impl Folio {
         let is_dir = sel.is_dir();
         let sub = lookup_info(sel)
             .map(|i| {
-                let mut parts = vec![i.kind.clone()];
+                let mut parts = vec![i.kind(sel)];
                 if !is_dir {
                     parts.push(i.size.clone());
                 }
-                parts.push(i.modified.clone());
+                parts.push(i.modified());
                 parts.join(" · ")
             })
             .unwrap_or_default();
@@ -354,7 +355,7 @@ impl Folio {
         let body = match content {
             Some(c) => self.render_preview_content(sel, &c, cx),
             None if loading.is_some() => div().into_any_element(),
-            None => preview_placeholder(sel, "No preview"),
+            None => preview_placeholder(sel, i18n::s().no_preview),
         };
         div()
             .relative()
@@ -382,7 +383,7 @@ impl Folio {
                                 .bg(Theme::alpha(t.surface, 0xee))
                                 .text_xs()
                                 .text_color(rgb(t.text_muted))
-                                .child("Loading preview…"),
+                                .child(i18n::s().loading_preview),
                         ),
                 )
             })
@@ -448,7 +449,7 @@ impl Folio {
                         .py_1()
                         .track_scroll(self.preview_text_scroll.clone()),
                     )
-                    .when(truncated, |d| d.child(preview_note("Showing the first 1 MB")))
+                    .when(truncated, |d| d.child(preview_note(i18n::s().preview_text_limit)))
                     .into_any_element()
             }
             PreviewContent::Markdown(blocks) => div()
@@ -509,13 +510,13 @@ impl Folio {
                             .text_color(rgb(t.text))
                             .child(grid),
                     )
-                    .when(*truncated, |d| d.child(preview_note("Showing the first rows")))
+                    .when(*truncated, |d| d.child(preview_note(i18n::s().preview_rows_limit)))
                     .into_any_element()
             }
             PreviewContent::Listing { total, items, archive } => {
                 let head = match (archive, total) {
-                    (true, n) => format!("Archive · {}", items_label(*n)),
-                    (false, 0) => "Empty folder".to_string(),
+                    (true, n) => i18n::fmt_archive_preview(*n),
+                    (false, 0) => i18n::s().empty_folder.to_string(),
                     (false, n) => items_label(*n),
                 };
                 div()
@@ -545,7 +546,7 @@ impl Folio {
                                     .child(div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(t.text)).child(name.clone()))
                             }))
                             .when(items.len() < *total, |d| {
-                                d.child(div().text_xs().text_color(rgb(t.text_dim)).child(format!("…and {} more", total - items.len())))
+                                d.child(div().text_xs().text_color(rgb(t.text_dim)).child(i18n::fmt_more(total - items.len())))
                             }),
                     )
                     .into_any_element()
@@ -578,14 +579,14 @@ impl Folio {
                             .size_full(),
                         )
                     });
-                let rows = div().flex_none().flex().flex_col().gap_0p5().text_xs().children(details.iter().map(|(k, v)| {
+                let rows = div().flex_none().flex().flex_col().gap_0p5().text_xs().children(details.iter().map(|(field, value)| {
                     div()
                         .flex()
                         .gap_2()
-                        .child(div().flex_none().w(px(84.0)).text_color(rgb(t.text_dim)).child(k.clone()))
-                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(t.text)).child(v.clone()))
+                        .child(div().flex_none().w(px(84.0)).text_color(rgb(t.text_dim)).child(field.label()))
+                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(t.text)).child(if *field == MediaField::Channels { i18n::fmt_channels(value) } else { value.clone() }))
                 }));
-                let note = (!*playable).then(|| preview_note("This format can’t play here — open it in its app"));
+                let note = (!*playable).then(|| preview_note(i18n::s().media_unplayable));
                 let mut col = div().flex_1().min_h_0().flex().flex_col().gap_3();
                 if !video {
                     // Audio: artwork (or the icon) above the player bar.
@@ -598,7 +599,7 @@ impl Folio {
                 }
                 col.child(slot).children(note).child(rows).into_any_element()
             }
-            PreviewContent::Nothing => preview_placeholder(sel, "No preview"),
+            PreviewContent::Nothing => preview_placeholder(sel, i18n::s().no_preview),
         }
     }
 
@@ -754,11 +755,11 @@ impl Folio {
                         .rounded_full()
                         .bg(rgba(0x000000b0))
                         .text_xs()
-                        .child(div().px_1().text_color(rgba(0xffffffcc)).child(format!("{} / {}", current.min(meta.count), meta.count)))
+                        .child(div().px_1().text_color(rgba(0xffffffcc)).child(i18n::fmt_page_of(current.min(meta.count), meta.count)))
                         .child(btn("pdf-zoom-out", "−".into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_pdf(-1, cx))))
                         .child(div().text_color(rgba(0xffffffdd)).child(format!("{}%", (self.pdf_zoom * 100.0).round())))
                         .child(btn("pdf-zoom-in", "+".into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_pdf(1, cx))))
-                        .child(btn("pdf-zoom-fit", "Fit".into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_pdf(0, cx)))),
+                        .child(btn("pdf-zoom-fit", i18n::s().fit.into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_pdf(0, cx)))),
                 ),
             )
             .into_any_element()
@@ -806,7 +807,7 @@ impl Folio {
                             cx.notify();
                         }
                     })))
-                    .child(div().text_color(rgba(0xffffffdd)).child(format!("{} / {}", page + 1, count)))
+                    .child(div().text_color(rgba(0xffffffdd)).child(i18n::fmt_page_of(page + 1, count)))
                     .child(pager_btn("pdf-next", "›", page + 1 < count).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let count = lookup_pdf_count(&next_sel).unwrap_or(1);
                         if this.preview_page + 1 < count {
@@ -827,22 +828,22 @@ impl Folio {
     fn render_info_rows(&self, sel: &Path) -> AnyElement {
         let t = theme();
         let Some(info) = lookup_info(sel) else {
-            return div().text_xs().text_color(rgb(t.text_dim)).child("Loading…").into_any_element();
+            return div().text_xs().text_color(rgb(t.text_dim)).child(i18n::s().loading).into_any_element();
         };
         let mut rows = div().flex().flex_col().gap_1();
-        rows = rows.child(info_row("Kind", &info.kind));
-        rows = rows.child(info_row("Size", &info.size));
-        rows = rows.child(info_row("Created", &info.created));
-        rows = rows.child(info_row("Modified", &info.modified));
-        rows = rows.child(info_row("Last opened", &info.accessed));
+        rows = rows.child(info_row(i18n::s().kind, &info.kind(sel)));
+        rows = rows.child(info_row(i18n::s().size, &info.size));
+        rows = rows.child(info_row(i18n::s().created, &info.created()));
+        rows = rows.child(info_row(i18n::s().modified, &info.modified()));
+        rows = rows.child(info_row(i18n::s().last_opened, &info.accessed()));
         if let Some(d) = &info.dimensions {
-            rows = rows.child(info_row("Dimensions", d));
+            rows = rows.child(info_row(i18n::s().dimensions, d));
         }
-        if let Some(c) = &info.color {
-            rows = rows.child(info_row("Color", c));
+        if let Some(c) = info.color() {
+            rows = rows.child(info_row(i18n::s().color_space, c));
         }
-        if let Some(s) = &info.signed {
-            rows = rows.child(info_row("Signature", s));
+        if let Some(s) = info.signature() {
+            rows = rows.child(info_row(i18n::s().signature, s));
         }
         rows.into_any_element()
     }
@@ -858,7 +859,9 @@ impl Folio {
             .gap_3()
             .child(self.render_preview_header(sel));
         if show_preview {
-            stack = stack.child(self.render_preview_body(sel, cx));
+            stack = stack
+                .child(settings_title(i18n::s().preview))
+                .child(self.render_preview_body(sel, cx));
         }
         if p.info {
             stack = stack.child(
@@ -867,7 +870,7 @@ impl Folio {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(settings_title("Information"))
+                    .child(settings_title(i18n::s().information))
                     .child(self.render_info_rows(sel)),
             );
         }

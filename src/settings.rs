@@ -7,6 +7,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
+use crate::i18n;
 use crate::{
     DEFAULT_FOLDER_APP, default_folder_app_cached, is_default_folder_app, MAIN_VIEW, RECENTS_CAP,
     set_default_folder_app,
@@ -17,7 +18,8 @@ use crate::config::{
 use crate::keymap::{apply_keymap, canon_keystroke, KeyAction, Keymap, keymap, pretty_keystroke};
 use crate::macos::{discover_script_actions, ensure_scripts_dir};
 use crate::model::{path_label, RENAME_ERR_COLOR};
-use crate::prefs::{apply_prefs, palette_alpha, Prefs, prefs};
+use crate::i18n::Language;
+use crate::prefs::{apply_prefs, palette_alpha, Prefs, PrefsGlobal, prefs};
 use crate::sftp::{apply_sftp_servers, keychain_delete_password, sftp_servers, SftpServer};
 use crate::theme::{
     apply_icon_bg, apply_icon_pack, apply_menu_style, apply_theme, icon_bg, icon_pack, IconBg,
@@ -57,20 +59,20 @@ pub(crate) struct Settings {
 
 /// Section names shown as nested rail items for a settings tab (and the order
 /// they appear in the content pane, after the page header at child index 0).
-fn tab_sections(tab: usize) -> &'static [&'static str] {
+fn tab_sections(tab: usize) -> Vec<&'static str> {
     match tab {
-        0 => &[
-            "Explorer",
-            "Inspector",
-            "Command Palette",
-            "Sidebar",
-            "Connections",
-            "Script Actions",
-            "Software Update",
-            "Developer",
+        0 => vec![
+            i18n::s().explorer,
+            i18n::s().inspector,
+            i18n::s().command_palette,
+            i18n::s().sidebar,
+            i18n::s().connections,
+            i18n::s().script_actions,
+            i18n::s().software_update,
+            i18n::s().developer,
         ],
-        2 => &["Theme", "Colors", "Menu", "App Icon", "Icon Pack"],
-        _ => &[],
+        2 => vec![i18n::s().theme, i18n::s().colors, i18n::s().menu, i18n::s().app_icon, i18n::s().icon_pack],
+        _ => vec![],
     }
 }
 
@@ -78,6 +80,7 @@ impl Settings {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         // Repaint when the shared update-check state changes (the check runs
         // async; the main window may also drive it).
+        cx.observe_global::<PrefsGlobal>(|_, cx| cx.notify()).detach();
         cx.observe_global::<UpdateCheckGlobal>(|_, cx| cx.notify()).detach();
         Settings {
             tab: 0,
@@ -282,7 +285,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let tabs = [("General", "\u{2699}"), ("Keybinds", "\u{2318}"), ("Customization", "\u{25d0}")];
+        let tabs = [(i18n::s().general, "\u{2699}"), (i18n::s().keybinds, "\u{2318}"), (i18n::s().customization, "\u{25d0}")];
 
         // Left tab rail.
         let mut tab_items: Vec<AnyElement> = Vec::new();
@@ -369,7 +372,7 @@ impl Render for Settings {
                     .text_base()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(t.text))
-                    .child("Settings"),
+                    .child(i18n::s().settings),
             )
             .children(tab_items);
 
@@ -509,12 +512,12 @@ impl Settings {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_color(rgb(t.text)).child("Search window opacity"))
+                    .child(div().text_color(rgb(t.text)).child(i18n::s().search_window_opacity))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(t.text_muted))
-                            .child("How opaque the Cmd+P search window is. Click the number to type a value (20–100). Lower lets the explorer show through."),
+                            .child(i18n::s().search_opacity_desc),
                     ),
             )
             .child(
@@ -528,6 +531,49 @@ impl Settings {
                     .child(step_btn("opacity-inc", "+", 1)),
             )
             .into_any_element()
+    }
+
+    fn render_language_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let strings = i18n::s();
+        let active_language = prefs().language;
+        let choices = [
+            (Language::System, strings.language_system),
+            (Language::En, strings.language_en),
+            (Language::ZhCn, strings.language_zh_cn),
+        ];
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(strings.language)
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .bg(rgb(t.surface))
+                    .children(choices.into_iter().map(|(language, label)| {
+                        div()
+                            .id(SharedString::from(format!("language-{}", language.key())))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(language == active_language, |d| d.bg(rgb(t.selected)))
+                            .hover(|d| d.bg(rgb(t.hover)))
+                            .child(label)
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                let mut next = prefs();
+                                if next.language != language {
+                                    next.language = language;
+                                    apply_prefs(next, cx);
+                                }
+                            }))
+                    })),
+            )
     }
 
     /// The General tab as an ordered list of blocks: page header, then one card
@@ -551,12 +597,8 @@ impl Settings {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_color(rgb(t.text)).child("Scripts folder"))
-                    .child(div().text_xs().text_color(rgb(t.text_muted)).child(format!(
-                        "{} script{} loaded — the README there explains the format.",
-                        script_count,
-                        if script_count == 1 { "" } else { "s" }
-                    ))),
+                    .child(div().text_color(rgb(t.text)).child(i18n::s().scripts_folder))
+                    .child(div().text_xs().text_color(rgb(t.text_muted)).child(i18n::fmt_scripts_loaded(script_count))),
             )
             .child(
                 div()
@@ -570,7 +612,7 @@ impl Settings {
                     .text_color(rgb(t.text))
                     .hover(|s| s.bg(rgb(t.hover)))
                     .active(|s| s.bg(rgb(t.selected)))
-                    .child("Open Scripts Folder")
+                    .child(i18n::s().open_scripts_folder)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
                         if let Some(dir) = ensure_scripts_dir() {
                             let _ = Command::new("open").arg(&dir).spawn();
@@ -585,10 +627,8 @@ impl Settings {
         connection_rows.push(
             toggle_row(
                 "tg-ssh-system",
-                "Use my ~/.ssh configuration",
-                "On: connect using your existing SSH keys, ~/.ssh/config aliases, and \
-                 known_hosts — nothing is stored in the app. Off: use the private-key \
-                 path you set per server.",
+                i18n::s().use_ssh_config,
+                i18n::s().ssh_config_desc,
                 p.ssh_use_system,
                 cx.listener(|_, _: &ClickEvent, _, cx| {
                     let mut np = prefs();
@@ -607,8 +647,7 @@ impl Settings {
                     .text_xs()
                     .text_color(rgb(t.text_dim))
                     .child(
-                        "No saved servers yet. Add one from the sidebar: Connect to \
-                         Server\u{2026} then enter sftp://user@host (or an ~/.ssh alias).",
+                        i18n::s().no_saved_servers,
                     )
                     .into_any_element(),
             );
@@ -650,7 +689,7 @@ impl Settings {
                                 .hover(|s| s.border_color(rgb(0xd9544f)).text_color(rgb(0xd9544f)))
                                 .border_1()
                                 .border_color(rgb(t.border))
-                                .child("Remove")
+                                .child(i18n::s().remove)
                                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                     if srv.use_password {
                                         keychain_delete_password(&srv);
@@ -670,18 +709,19 @@ impl Settings {
 
         vec![
             settings_header(
-                "General",
-                "How the explorer behaves and what the side panels show.",
+                i18n::s().general,
+                i18n::s().general_desc,
             )
             .into_any_element(),
             settings_section(
-                "Explorer",
-                Some("Navigation and the file list."),
+                i18n::s().explorer,
+                Some(i18n::s().explorer_desc),
                 vec![
+                    self.render_language_row(cx).into_any_element(),
                     toggle_row(
                         "tg-settings-tab",
-                        "Open Settings in a tab",
-                        "Show Settings as a tab in the main window (\u{2318}, switches to it if it's already open) instead of a separate window.",
+                        i18n::s().settings_in_tab,
+                        i18n::s().settings_in_tab_desc,
                         p.settings_in_tab,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -693,8 +733,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-show-parent",
-                        "Show \u{201c}..\u{201d} (up one level)",
-                        "Show the leading \u{201c}..\u{201d} entry in list view that navigates to the parent folder.",
+                        i18n::s().show_parent,
+                        i18n::s().show_parent_desc,
                         p.show_parent,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -706,8 +746,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-folders-first",
-                        "Keep folders on top",
-                        "Always sort folders before files regardless of sort column or direction.",
+                        i18n::s().folders_first,
+                        i18n::s().folders_first_desc,
                         p.folders_first,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -719,8 +759,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-double-click-folders",
-                        "Double-click to open folders",
-                        "A single click only selects a folder; double-click opens it, like Finder. Off by default (a single click opens).",
+                        i18n::s().double_click_folders,
+                        i18n::s().double_click_folders_desc,
                         p.double_click_folders,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -732,8 +772,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-enter-opens",
-                        "Return opens items",
-                        "Return enters the selected folder or opens the selected file. Off by default: Return renames, like Finder (F2 always renames).",
+                        i18n::s().return_opens,
+                        i18n::s().return_opens_desc,
                         p.enter_opens,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -745,10 +785,10 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-default-folder-app",
-                        "Open folders in Folio",
+                        i18n::s().open_folders_in_folio,
                         &match &self.folder_app_error {
-                            None => "Make Folio the default app for folders, so \u{201c}open .\u{201d} in Terminal and folders opened from other apps show up here instead of Finder. Finder itself keeps working. Turn off to hand folders back to Finder.".to_string(),
-                            Some(e) => format!("\u{26a0} Couldn\u{2019}t change the default folder app: {e}"),
+                            None => i18n::s().open_folders_in_folio_desc.to_string(),
+                            Some(e) => i18n::fmt_folder_app_error(e),
                         },
                         default_folder_app_cached(),
                         cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -767,8 +807,8 @@ impl Settings {
 
                     toggle_row(
                         "tg-filter-button",
-                        "Filter button",
-                        "Show the always-on \u{201c}Filter\u{201d} button in the bottom-right corner. Pressing / still opens the filter either way.",
+                        i18n::s().filter_button,
+                        i18n::s().filter_button_desc,
                         p.show_filter_button,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -780,8 +820,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-terminal",
-                        "Terminal mode",
-                        "Show a command input at the bottom to move through the explorer like a terminal (with path/command autocomplete).",
+                        i18n::s().terminal_mode,
+                        i18n::s().terminal_mode_desc,
                         p.terminal,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -793,8 +833,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-term-history",
-                        "Terminal history",
-                        "Show a scrollback of what you've typed and command output above the input (otherwise it's just the input line).",
+                        i18n::s().terminal_history,
+                        i18n::s().terminal_history_desc,
                         p.term_history,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -807,13 +847,13 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "Inspector",
-                Some("The side panel shown when you click a file."),
+                i18n::s().inspector,
+                Some(i18n::s().inspector_desc),
                 vec![
                     toggle_row(
                         "tg-preview",
-                        "Preview",
-                        "Click a file once to preview it (images, PDFs, documents, \u{2026}) in the inspector panel.",
+                        i18n::s().preview,
+                        i18n::s().preview_desc,
                         p.preview,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -825,8 +865,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-preview-pages",
-                        "Preview page controls",
-                        "Show \u{2039} \u{203a} arrows under multi-page PDF previews to flip through the pages without opening the file.",
+                        i18n::s().preview_page_controls,
+                        i18n::s().preview_page_controls_desc,
                         p.preview_pages,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -838,8 +878,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-info",
-                        "Information",
-                        "Click a file once to see its details (kind, size, dates, dimensions, color space, and more) in the inspector panel.",
+                        i18n::s().information,
+                        i18n::s().information_desc,
                         p.info,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -852,13 +892,13 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "Command Palette",
-                Some("The Cmd+P search and actions."),
+                i18n::s().command_palette,
+                Some(i18n::s().command_palette_desc),
                 vec![
                     toggle_row(
                         "tg-palette-history",
-                        "Command palette history",
-                        "Give Cmd+P its own query history: press Up/Down in the palette to cycle through your previous searches.",
+                        i18n::s().palette_history,
+                        i18n::s().palette_history_desc,
                         p.palette_history,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -874,13 +914,13 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "Sidebar",
+                i18n::s().sidebar,
                 None,
                 vec![
                     toggle_row(
                         "tg-groups",
-                        "Sidebar groups",
-                        "Create custom groups of files/folders in the sidebar. Right-click the sidebar to make a group, then right-click any item to add it.",
+                        i18n::s().sidebar_groups,
+                        i18n::s().sidebar_groups_desc,
                         p.groups_enabled,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -892,8 +932,8 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-waterfall",
-                        "Waterfall folder tree",
-                        "Show an expandable tree of the current folder's subfolders at the bottom of the sidebar. Click a triangle to drill in, click a name to open it in the pane.",
+                        i18n::s().waterfall_tree,
+                        i18n::s().waterfall_tree_desc,
                         p.waterfall,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -905,10 +945,10 @@ impl Settings {
                     .into_any_element(),
                     stepper_row(
                         "st-recents",
-                        "Recent folders",
-                        "How many recently-visited folders to show in the sidebar (0 hides the Recents section).",
+                        i18n::s().recent_folders,
+                        i18n::s().recent_folders_desc,
                         if p.recent_limit == 0 {
-                            "Off".to_string()
+                            i18n::s().off.to_string()
                         } else {
                             p.recent_limit.to_string()
                         },
@@ -929,18 +969,18 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "Connections",
-                Some("SFTP servers — browse remote hosts over SSH from the sidebar."),
+                i18n::s().connections,
+                Some(i18n::s().connections_desc),
                 connection_rows,
             ),
             settings_section(
-                "Script Actions",
-                Some("Run your own shell scripts from the right-click menu."),
+                i18n::s().script_actions,
+                Some(i18n::s().script_actions_desc),
                 vec![
                     toggle_row(
                         "tg-script-actions",
-                        "Run script actions",
-                        "Show your own shell scripts (from the Scripts folder) in the right-click menu for matching files, and run them with the selected paths. Only scripts you put there run \u{2014} treat it like your ~/bin.",
+                        i18n::s().run_script_actions,
+                        i18n::s().run_script_actions_desc,
                         p.script_actions,
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
@@ -957,17 +997,17 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "Software Update",
+                i18n::s().software_update,
                 None,
                 vec![self.render_update_row(cx)],
             ),
             settings_section(
-                "Developer",
-                Some("Diagnostics for checking performance."),
+                i18n::s().developer,
+                Some(i18n::s().developer_desc),
                 vec![toggle_row(
                     "tg-show-fps",
-                    "Frame rate meter",
-                    "Show a live FPS readout in the top-right of the explorer window. Forces continuous redraws to measure them, so it uses some CPU while on \u{2014} meant for checking smoothness, not everyday use.",
+                    i18n::s().fps_meter,
+                    i18n::s().fps_meter_desc,
                     p.show_fps,
                     cx.listener(|_, _: &ClickEvent, _, cx| {
                         let mut np = prefs();
@@ -982,7 +1022,7 @@ impl Settings {
                 .pt_1()
                 .child(reset_button(
                     "reset-general",
-                    "Reset General to Default",
+                    i18n::s().reset_general,
                     cx.listener(|_, _: &ClickEvent, _, cx| {
                         apply_prefs(Prefs::default(), cx);
                         cx.notify();
@@ -999,17 +1039,17 @@ impl Settings {
         let state = cx.global::<UpdateCheckGlobal>().0.clone();
         let status: Option<String> = match &state {
             UpdateCheck::Idle => None,
-            UpdateCheck::Checking => Some("Checking\u{2026}".into()),
-            UpdateCheck::UpToDate => Some("You\u{2019}re up to date.".into()),
-            UpdateCheck::Available(v) => Some(format!("{v} is available.")),
-            UpdateCheck::Failed => Some("Couldn\u{2019}t reach GitHub \u{2014} try again.".into()),
-            UpdateCheck::Install(v) => Some(format!("Installing {v}\u{2026} the app will relaunch.")),
+            UpdateCheck::Checking => Some(i18n::s().checking.into()),
+            UpdateCheck::UpToDate => Some(i18n::s().up_to_date.into()),
+            UpdateCheck::Available(v) => Some(i18n::fmt_release_available(v)),
+            UpdateCheck::Failed => Some(i18n::s().github_unreachable.into()),
+            UpdateCheck::Install(v) => Some(i18n::fmt_installing_update(v)),
         };
         let button: Option<&'static str> = match &state {
-            UpdateCheck::Idle => Some("Check for Updates"),
-            UpdateCheck::UpToDate => Some("Check Again"),
-            UpdateCheck::Failed => Some("Try Again"),
-            UpdateCheck::Available(_) => Some("Install & Relaunch"),
+            UpdateCheck::Idle => Some(i18n::s().check_for_updates),
+            UpdateCheck::UpToDate => Some(i18n::s().check_again),
+            UpdateCheck::Failed => Some(i18n::s().try_again),
+            UpdateCheck::Available(_) => Some(i18n::s().install_and_relaunch),
             UpdateCheck::Checking | UpdateCheck::Install(_) => None,
         };
         let avail = matches!(state, UpdateCheck::Available(_));
@@ -1066,18 +1106,17 @@ impl Settings {
                     .child(
                         div()
                             .text_color(rgb(t.text))
-                            .child(format!(
-                                "Version {} ({})",
+                            .child(i18n::fmt_version(
                                 env!("CARGO_PKG_VERSION"),
                                 // Build stamp (git short SHA) baked in at compile
                                 // time so "which build am I actually running?"
                                 // is answerable from Settings. "dev" when built
                                 // without the stamp.
-                                option_env!("FOLIO_BUILD_SHA").unwrap_or("dev")
+                                option_env!("FOLIO_BUILD_SHA").unwrap_or("dev"),
                             )),
                     )
                     .child(div().text_xs().text_color(rgb(t.text_muted)).child(
-                        "Check GitHub for a newer release and install it in place \u{2014} the app swaps itself and relaunches.",
+                        i18n::s().update_desc,
                     )),
             )
             .child(right)
@@ -1087,7 +1126,7 @@ impl Settings {
     fn render_keybinds(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = theme();
         let km = keymap();
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut rows = [Vec::new(), Vec::new()];
         let mut clashing = 0usize;
         for action in KeyAction::ALL.iter().copied() {
             let recording = self.recording == Some(action);
@@ -1097,19 +1136,19 @@ impl Settings {
             clashing += usize::from(conflict);
             let note = conflict.then(|| {
                 let mut names: Vec<String> = others.iter().map(|o| o.label().to_string()).collect();
-                names.extend(fixed.map(|f| format!("built-in {f}")));
-                format!("Also used by {} — only one will run", names.join(", "))
+                names.extend(fixed.map(|f| i18n::fmt_builtin_shortcut(f)));
+                i18n::fmt_shortcut_conflict(&names)
             });
             // The binding chip: shows the keystroke, "Unbound", or a recording hint.
             let (chip_text, chip_dim) = if recording {
-                ("Press keys… (⌫ clear, esc cancel)".to_string(), false)
+                (i18n::s().record_keys.to_string(), false)
             } else {
                 match binding {
                     Some(b) => (pretty_keystroke(b), false),
-                    None => ("Unbound".to_string(), true),
+                    None => (i18n::s().unbound.to_string(), true),
                 }
             };
-            rows.push(
+            rows[usize::from(action.is_palette())].push(
                 div()
                     .flex()
                     .items_center()
@@ -1156,10 +1195,11 @@ impl Settings {
                     .into_any_element(),
             );
         }
+        let [general, palette] = rows;
         vec![
             settings_header(
-                "Keybinds",
-                "Click a shortcut, then press the keys. \u{232b} clears it; Esc cancels.",
+                i18n::s().keybinds,
+                i18n::s().keybinds_desc,
             )
             .into_any_element(),
             if clashing > 0 {
@@ -1171,19 +1211,18 @@ impl Settings {
                     .border_color(rgb(RENAME_ERR_COLOR))
                     .text_xs()
                     .text_color(rgb(RENAME_ERR_COLOR))
-                    .child(format!(
-                        "⚠ {clashing} shortcuts conflict — marked in red below. Rebind or clear one of each pair."
-                    ))
+                    .child(i18n::fmt_shortcut_conflict_count(clashing))
                     .into_any_element()
             } else {
                 div().into_any_element()
             },
-            settings_section("Shortcuts", None, rows),
+            settings_section(KeyAction::NewTab.category_label(), None, general),
+            settings_section(KeyAction::PaletteCursorStart.category_label(), None, palette),
             div()
                 .pt_1()
                 .child(reset_button(
                     "reset-keybinds",
-                    "Reset Shortcuts to Default",
+                    i18n::s().reset_keybinds,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.recording = None;
                         apply_keymap(Keymap::defaults(), cx);
@@ -1291,7 +1330,7 @@ impl Settings {
                 div()
                     .text_xs()
                     .text_color(rgb(t.text_muted))
-                    .child("Live preview of the right-click menu."),
+                    .child(i18n::s().menu_preview),
             )
             .into_any_element();
 
@@ -1310,7 +1349,7 @@ impl Settings {
                         div()
                             .text_xs()
                             .text_color(rgb(t.text_muted))
-                            .child("Pick a color below or upload an image (PNG or JPG; square looks best)."),
+                            .child(i18n::s().icon_bg_desc),
                     )
                     .child(
                         div()
@@ -1327,13 +1366,13 @@ impl Settings {
                                     .border_1()
                                     .border_color(rgb(t.border))
                                     .hover(|s| s.border_color(rgb(t.accent)))
-                                    .child("Upload Background\u{2026}")
+                                    .child(i18n::s().upload_background)
                                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                         let rx = cx.prompt_for_paths(PathPromptOptions {
                                             files: true,
                                             directories: false,
                                             multiple: false,
-                                            prompt: Some("Choose Background Image".into()),
+                                            prompt: Some(i18n::s().choose_background_image.into()),
                                         });
                                         cx.spawn(async move |_, cx| {
                                             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1358,7 +1397,7 @@ impl Settings {
                                     .cursor_pointer()
                                     .bg(rgb(t.hover))
                                     .hover(|s| s.bg(rgb(t.selected)))
-                                    .child("Reset")
+                                    .child(i18n::s().reset)
                                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                         apply_icon_bg(IconBg::Default, cx);
                                     })),
@@ -1376,8 +1415,8 @@ impl Settings {
                 div()
                     .text_color(rgb(t.text))
                     .child(match icon_pack() {
-                        Some(p) => format!("Current pack: {}", path_label(&p)),
-                        None => "Using macOS icons".to_string(),
+                        Some(p) => i18n::fmt_current_icon_pack(&path_label(&p)),
+                        None => i18n::s().using_macos_icons.to_string(),
                     }),
             )
             .child(
@@ -1395,13 +1434,13 @@ impl Settings {
                             .border_1()
                             .border_color(rgb(t.border))
                             .hover(|s| s.border_color(rgb(t.accent)))
-                            .child("Choose Folder\u{2026}")
+                            .child(i18n::s().choose_folder)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                     files: false,
                                     directories: true,
                                     multiple: false,
-                                    prompt: Some("Choose Icon Pack".into()),
+                                    prompt: Some(i18n::s().choose_icon_pack.into()),
                                 });
                                 cx.spawn(async move |this, cx| {
                                     if let Ok(Ok(Some(paths))) = rx.await {
@@ -1423,7 +1462,7 @@ impl Settings {
                             .cursor_pointer()
                             .bg(rgb(t.hover))
                             .hover(|s| s.bg(rgb(t.selected)))
-                            .child("Use macOS icons")
+                            .child(i18n::s().use_macos_icons)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 apply_icon_pack(None, cx);
                             })),
@@ -1434,46 +1473,45 @@ impl Settings {
                     .text_xs()
                     .text_color(rgb(t.text_dim))
                     .child(
-                        "A folder of images named folder.png, file.png, and per-extension \
-                         (e.g. pdf.png, png.png). PNG with transparency works best.",
+                        i18n::s().icon_pack_format,
                     ),
             )
             .into_any_element();
 
         vec![
             settings_header(
-                "Customization",
-                "Make Folio yours \u{2014} palette, menus, and app icon.",
+                i18n::s().customization,
+                i18n::s().customization_desc,
             )
             .into_any_element(),
             settings_section(
-                "Theme",
-                Some("Pick a starting palette, then fine-tune the colors below."),
+                i18n::s().theme,
+                Some(i18n::s().theme_desc),
                 vec![presets_grid],
             ),
             settings_section(
-                "Colors",
-                Some("Core interface colors. Type a hex value or pick from the swatches."),
+                i18n::s().colors,
+                Some(i18n::s().colors_desc),
                 vec![
                     color_block(
-                        "Background",
-                        "The main window and file list.",
+                        i18n::s().background,
+                        i18n::s().background_desc,
                         ColorTarget::Bg,
                         t.bg,
                         self.color_row("bg", t.bg, |t, c| t.bg = c, cx).into_any_element(),
                         self.hex_field(ColorTarget::Bg, t.bg, cx).into_any_element(),
                     ),
                     color_block(
-                        "Text",
-                        "Primary text throughout the app.",
+                        i18n::s().text,
+                        i18n::s().text_desc,
                         ColorTarget::Text,
                         t.text,
                         self.color_row("text", t.text, |t, c| t.text = c, cx).into_any_element(),
                         self.hex_field(ColorTarget::Text, t.text, cx).into_any_element(),
                     ),
                     color_block(
-                        "Mouseover",
-                        "The highlight behind hovered rows and buttons.",
+                        i18n::s().mouseover,
+                        i18n::s().mouseover_desc,
                         ColorTarget::Hover,
                         t.hover,
                         self.color_row("hover", t.hover, |t, c| t.hover = c, cx).into_any_element(),
@@ -1482,13 +1520,13 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "Menu",
-                Some("The right-click / dropdown menu appearance."),
+                i18n::s().menu,
+                Some(i18n::s().menu_desc),
                 vec![
                     menu_preview_row,
                     color_block(
-                        "Menu color",
-                        "The menu background.",
+                        i18n::s().menu_color,
+                        i18n::s().menu_color_desc,
                         ColorTarget::MenuBg,
                         menu_style().bg,
                         self.menu_color_row("menubg", menu_style().bg, |m, c| m.bg = c, cx)
@@ -1496,8 +1534,8 @@ impl Settings {
                         self.hex_field(ColorTarget::MenuBg, menu_style().bg, cx).into_any_element(),
                     ),
                     color_block(
-                        "Letter color",
-                        "The menu text.",
+                        i18n::s().menu_text_color,
+                        i18n::s().menu_text_color_desc,
                         ColorTarget::MenuText,
                         menu_style().text,
                         self.menu_color_row("menutext", menu_style().text, |m, c| m.text = c, cx)
@@ -1507,8 +1545,8 @@ impl Settings {
                     ),
                     stepper_row(
                         "st-menu-opacity",
-                        "Opacity",
-                        "Menu background opacity (lower is more see-through).",
+                        i18n::s().opacity,
+                        i18n::s().menu_opacity_desc,
                         format!("{}%", menu_style().opacity),
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut m = menu_style();
@@ -1526,9 +1564,9 @@ impl Settings {
                     .into_any_element(),
                     stepper_row(
                         "st-menu-size",
-                        "Text size",
-                        "Menu font size in pixels.",
-                        format!("{}px", menu_style().font_px as i32),
+                        i18n::s().text_size,
+                        i18n::s().menu_text_size_desc,
+                        format!("{}{}", menu_style().font_px as i32, i18n::s().unit_pixels),
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut m = menu_style();
                             m.font_px = (m.font_px - 1.0).max(9.0);
@@ -1546,20 +1584,20 @@ impl Settings {
                 ],
             ),
             settings_section(
-                "App Icon",
-                Some("The Dock and Finder icon."),
+                i18n::s().app_icon,
+                Some(i18n::s().app_icon_desc),
                 vec![app_icon_row, self.icon_color_row(cx).into_any_element()],
             ),
             settings_section(
-                "Icon Pack",
-                Some("Replace macOS file icons with your own image set."),
+                i18n::s().icon_pack,
+                Some(i18n::s().icon_pack_desc),
                 vec![icon_pack_row],
             ),
             div()
                 .pt_1()
                 .child(reset_button(
                     "reset-customization",
-                    "Reset Customization to Default",
+                    i18n::s().reset_customization,
                     cx.listener(|_, _: &ClickEvent, _, cx| {
                         apply_theme(Theme::default(), cx);
                         apply_menu_style(MenuStyle::default(), cx);
@@ -1666,11 +1704,11 @@ impl Settings {
             .border_1()
             .border_color(rgb(t.border_strong))
             .shadow_lg()
-            .child(row("Open"))
-            .child(row("Rename"))
-            .child(row("Add to Bookmarks"))
+            .child(row(i18n::s().open))
+            .child(row(i18n::s().rename))
+            .child(row(i18n::s().add_to_bookmarks))
             .child(div().my_1().mx_2().h(px(1.0)).bg(rgb(t.border_strong)))
-            .child(row("Move to Trash"))
+            .child(row(i18n::s().move_to_trash))
     }
 
     /// A live preview of the app icon (the recolored base — matches the Dock).
@@ -1960,7 +1998,7 @@ fn palette_opacity_preview() -> AnyElement {
                 .border_b_1()
                 .border_color(rgb(t.border_strong))
                 .child(div().flex_none().text_color(rgb(t.accent)).child("›"))
-                .child(div().text_color(rgb(t.text)).child("Documents")),
+                .child(div().text_color(rgb(t.text)).child(i18n::s().group_documents)),
         )
         // A selected result + a plain one.
         .child(
@@ -1972,7 +2010,7 @@ fn palette_opacity_preview() -> AnyElement {
                 .h(px(24.0))
                 .bg(rgb(t.selected))
                 .child(div().flex_none().w(px(12.0)).h(px(12.0)).rounded_sm().bg(rgb(t.accent)))
-                .child(div().text_color(rgb(t.text)).child("Documents"))
+                .child(div().text_color(rgb(t.text)).child(i18n::s().group_documents))
                 .child(div().text_xs().text_color(rgb(t.text_muted)).child("~/Documents")),
         )
         .child(
@@ -1983,7 +2021,7 @@ fn palette_opacity_preview() -> AnyElement {
                 .px_3()
                 .h(px(24.0))
                 .child(div().flex_none().w(px(12.0)).h(px(12.0)).rounded_sm().bg(rgb(t.accent)))
-                .child(div().text_color(rgb(t.text)).child("Downloads"))
+                .child(div().text_color(rgb(t.text)).child(i18n::s().downloads))
                 .child(div().text_xs().text_color(rgb(t.text_muted)).child("~/Downloads")),
         )
         // Footer hints.
@@ -1999,9 +2037,9 @@ fn palette_opacity_preview() -> AnyElement {
                 .text_xs()
                 .text_color(rgb(t.text_dim))
                 .child(hint("↩"))
-                .child("Open")
+                .child(i18n::s().open)
                 .child(hint("esc"))
-                .child("Close"),
+                .child(i18n::s().close),
         );
 
     div()
@@ -2160,12 +2198,15 @@ pub(crate) fn open_settings_window(cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Settings".into()),
+                title: Some(i18n::s().settings.into()),
                 ..Default::default()
             }),
             ..Default::default()
         },
         |window, cx| {
+            window.observe_global::<PrefsGlobal>(cx, |window, _| {
+                window.set_window_title(i18n::s().settings);
+            }).detach();
             let view = cx.new(Settings::new);
             window.focus(&view.read(cx).focus);
             view

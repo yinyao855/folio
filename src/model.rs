@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 use chrono::{DateTime, Local};
 use gpui::{Context, div, prelude::*, rgb, ScrollHandle, UniformListScrollHandle, Window};
 
+use crate::i18n;
 use crate::app::Folio;
 use crate::config::home_dir;
 use crate::fs_listing::{DirSig, sort_entries};
@@ -58,6 +59,16 @@ pub(crate) enum Column {
 }
 
 impl Column {
+    pub(crate) fn label(self) -> &'static str {
+        let strings = i18n::s();
+        match self {
+            Self::Name => strings.name,
+            Self::Kind => strings.kind,
+            Self::Date => strings.date_modified,
+            Self::Size => strings.size,
+        }
+    }
+
     pub(crate) fn key(self) -> usize {
         match self {
             Column::Name => 0,
@@ -471,12 +482,12 @@ pub(crate) enum SortKey {
 impl SortKey {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            SortKey::None => "None",
-            SortKey::Name => "Name",
-            SortKey::Kind => "Kind",
-            SortKey::Modified => "Date Modified",
-            SortKey::Created => "Date Created",
-            SortKey::Size => "Size",
+            SortKey::None => i18n::s().none,
+            SortKey::Name => i18n::s().name,
+            SortKey::Kind => i18n::s().kind,
+            SortKey::Modified => i18n::s().date_modified,
+            SortKey::Created => i18n::s().date_created,
+            SortKey::Size => i18n::s().size,
         }
     }
 }
@@ -1022,6 +1033,15 @@ pub(crate) enum BatchMode {
 }
 
 impl BatchMode {
+    pub(crate) fn label(self) -> &'static str {
+        let strings = i18n::s();
+        match self {
+            Self::Replace => strings.replace_text,
+            Self::Add => strings.add_text,
+            Self::Number => strings.number,
+        }
+    }
+
     pub(crate) fn field_count(self) -> usize {
         match self {
             BatchMode::Add => 1,
@@ -1075,9 +1095,9 @@ impl BatchRename {
                     BatchMode::Number => format!("{} {}{ext}", self.a.trim(), start + i as u64),
                 };
                 let problem = if new.trim().is_empty() {
-                    Some("Name can't be empty")
+                    Some(i18n::s().empty_name)
                 } else if new.contains('/') || new.contains(':') {
-                    Some("Names can’t contain “/” or “:”")
+                    Some(i18n::s().invalid_name_characters)
                 } else {
                     None
                 };
@@ -1106,7 +1126,7 @@ impl BatchRename {
             if seen.get(&key).copied().unwrap_or(0) > 1
                 || (!case_only && to.exists() && !renamed_away.contains(&key))
             {
-                *problem = Some("Name already taken");
+                *problem = Some(i18n::s().name_taken);
             }
         }
         out
@@ -1138,13 +1158,22 @@ pub(crate) fn group_digits(n: u64) -> String {
 
 /// "1 item" / "3 items".
 pub(crate) fn items_label(n: usize) -> String {
-    if n == 1 { "1 item".to_string() } else { format!("{n} items") }
+    i18n::fmt_items(n)
 }
 
-/// A human-readable kind label for a file (e.g. "Microsoft Excel", "DWG File").
+/// A stable English kind label for sorting.
 pub(crate) fn kind_label(name: &str, is_dir: bool) -> String {
+    kind_label_for(i18n::Locale::En, name, is_dir)
+}
+
+pub(crate) fn kind_display_label(name: &str, is_dir: bool) -> String {
+    kind_label_for(i18n::locale(), name, is_dir)
+}
+
+fn kind_label_for(locale: i18n::Locale, name: &str, is_dir: bool) -> String {
+    let strings = i18n::strings_for(locale);
     if is_dir {
-        return "Directory".to_string();
+        return strings.directory.to_owned();
     }
     let ext = Path::new(name)
         .extension()
@@ -1152,35 +1181,35 @@ pub(crate) fn kind_label(name: &str, is_dir: bool) -> String {
         .map(|e| e.to_lowercase());
 
     match ext.as_deref() {
-        Some("xlsx" | "xls" | "xlsm" | "xlsb") => "Microsoft Excel".to_string(),
-        Some("docx" | "doc") => "Microsoft Word".to_string(),
-        Some("pptx" | "ppt") => "Microsoft PowerPoint".to_string(),
-        Some("pdf") => "PDF Document".to_string(),
-        Some("txt" | "md" | "rtf" | "log") => "Text Document".to_string(),
-        Some("csv" | "tsv") => "CSV File".to_string(),
-        Some("dwg") => "DWG File".to_string(),
-        Some("dxf") => "DXF File".to_string(),
+        Some("xlsx" | "xls" | "xlsm" | "xlsb") => strings.microsoft_excel.to_owned(),
+        Some("docx" | "doc") => strings.microsoft_word.to_owned(),
+        Some("pptx" | "ppt") => strings.microsoft_powerpoint.to_owned(),
+        Some("pdf") => strings.pdf_document.to_owned(),
+        Some("txt" | "md" | "rtf" | "log") => strings.text_document.to_owned(),
+        Some("csv" | "tsv") => strings.csv_file.to_owned(),
+        Some("dwg") => strings.dwg_file.to_owned(),
+        Some("dxf") => strings.dxf_file.to_owned(),
         // Images/video/audio/archives show their format, e.g. "PNG Image".
-        Some("jpg" | "jpeg") => "JPEG Image".to_string(),
+        Some("jpg" | "jpeg") => strings.jpeg_image.to_owned(),
         Some(e @ ("png" | "gif" | "bmp" | "tiff" | "heic" | "webp" | "svg")) => {
-            format!("{} Image", e.to_uppercase())
+            format!("{} {}", e.to_uppercase(), strings.kind_image)
         }
         Some(e @ ("mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v")) => {
-            format!("{} Video", e.to_uppercase())
+            format!("{} {}", e.to_uppercase(), strings.kind_video)
         }
         Some(e @ ("mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg")) => {
-            format!("{} Audio", e.to_uppercase())
+            format!("{} {}", e.to_uppercase(), strings.kind_audio)
         }
         Some(e @ ("zip" | "tar" | "gz" | "7z" | "rar" | "bz2" | "xz" | "dmg")) => {
-            format!("{} Archive", e.to_uppercase())
+            format!("{} {}", e.to_uppercase(), strings.kind_archive)
         }
         Some(
             "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "java"
             | "rb" | "swift" | "zig" | "sh" | "json" | "toml" | "yaml" | "yml" | "html" | "css",
-        ) => "Source Code".to_string(),
-        Some("app") => "Application".to_string(),
-        Some(other) => format!("{} File", other.to_uppercase()),
-        None => "Document".to_string(),
+        ) => strings.source_code.to_owned(),
+        Some("app") => strings.application.to_owned(),
+        Some(other) => format!("{} {}", other.to_uppercase(), strings.kind_file),
+        None => strings.document.to_owned(),
     }
 }
 
@@ -1189,7 +1218,11 @@ pub(crate) fn format_date(modified: Option<SystemTime>) -> String {
     match modified {
         Some(time) => {
             let dt: DateTime<Local> = time.into();
-            dt.format("%b %e, %Y %l:%M %p").to_string()
+            let pattern = match i18n::locale() {
+                i18n::Locale::En => "%b %e, %Y %l:%M %p",
+                i18n::Locale::ZhCn => "%Y年%-m月%-d日 %H:%M",
+            };
+            dt.format(pattern).to_string()
         }
         None => "--".to_string(),
     }

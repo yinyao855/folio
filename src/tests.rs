@@ -1287,3 +1287,88 @@ fn top_k_keeps_best_deterministically() {
     }
     assert_eq!(t.into_sorted(), vec![(9, 1), (9, 3), (7, 4)]);
 }
+
+#[test]
+fn language_key_roundtrip() {
+    use crate::i18n::Language;
+
+    for (language, key) in [
+        (Language::System, "system"),
+        (Language::En, "en"),
+        (Language::ZhCn, "zh-CN"),
+    ] {
+        assert_eq!(language.key(), key);
+        assert_eq!(Language::from_key(key), Some(language));
+    }
+    for key in ["zh-cn", "zh_CN", "zh", "ZH_cn"] {
+        assert_eq!(Language::from_key(key), Some(Language::ZhCn));
+    }
+    assert_eq!(Language::from_key("SYSTEM"), Some(Language::System));
+    assert_eq!(Language::from_key("EN"), Some(Language::En));
+    assert_eq!(Language::from_key("fr"), None);
+    assert_eq!(crate::prefs::Prefs::default().language, Language::System);
+}
+
+#[test]
+fn locale_tag_parsing() {
+    use crate::i18n::{detect_system_locale, parse_locale_tag, Locale};
+
+    for tag in ["zh-Hans-CN", "zh_CN.UTF-8", "zh-CN", "ZH-hant", "zh"] {
+        assert_eq!(parse_locale_tag(tag), Locale::ZhCn, "{tag}");
+    }
+    for tag in ["en-US", "C", "POSIX", "", "fr-FR"] {
+        assert_eq!(parse_locale_tag(tag), Locale::En, "{tag}");
+    }
+    assert_eq!(detect_system_locale(), Locale::En);
+}
+
+#[test]
+fn i18n_strings_en_and_zh_cn() {
+    use crate::i18n::{self, Language, Locale};
+    use crate::keymap::KeyAction;
+    use crate::model::{items_label, kind_display_label, kind_label, BatchMode, Column, SortKey};
+    use crate::prefs::{set_active_prefs, Prefs};
+
+    let defaults = Prefs::default();
+    let action = KeyAction::MoveToTrash;
+    let action_id = action.id();
+
+    set_active_prefs(Prefs { language: Language::En, ..defaults });
+    assert_eq!(i18n::locale(), Locale::En);
+    assert_eq!(i18n::s().settings, "Settings");
+    assert_eq!(items_label(1), "1 item");
+    assert_eq!(items_label(2), "2 items");
+    assert_eq!(action.label(), "Move to Trash");
+    assert_eq!(i18n::kind_category_display("Folders"), "Folders");
+    assert_eq!(kind_display_label("photo.png", false), "PNG Image");
+    assert_eq!(i18n::fmt_page_of(2, 3), "2 / 3");
+    assert_eq!(
+        i18n::fmt_selected_summary(1, 2, 3, Some("1 KB"), 8),
+        "1 folder, 2 files selected (1 KB) of 8"
+    );
+
+    set_active_prefs(Prefs { language: Language::ZhCn, ..defaults });
+    assert_eq!(i18n::locale(), Locale::ZhCn);
+    assert_eq!(i18n::s().settings, "设置");
+    assert_eq!(items_label(1), "1 个项目");
+    assert_eq!(items_label(2), "2 个项目");
+    assert_eq!(action.label(), "移到废纸篓");
+    assert_eq!(action.id(), action_id);
+    assert_eq!(action.key(), "move_to_trash");
+    assert_eq!(i18n::kind_category_display("Folders"), "文件夹");
+    assert_eq!(i18n::kind_category_display("Text & Code"), "文本与代码");
+    assert_eq!(kind_display_label("photo.png", false), "PNG 图像");
+    assert_eq!(kind_label("photo.png", false), "PNG Image");
+    assert_eq!(Column::Kind.label(), "种类");
+    assert_eq!(SortKey::Created.label(), "创建日期");
+    assert_eq!(BatchMode::Add.label(), "添加文本");
+    assert_eq!(i18n::fmt_page_of(2, 3), "第 2 页 / 共 3 页");
+    assert_eq!(
+        i18n::fmt_selected_summary(1, 2, 3, Some("1 KB"), 8),
+        "已选择 1 个文件夹、2 个文件（1 KB），共 8 个项目"
+    );
+
+    set_active_prefs(defaults);
+    assert_eq!(i18n::locale(), Locale::En);
+    assert_eq!(i18n::s().settings, "Settings");
+}

@@ -5,6 +5,7 @@ use std::process::Command;
 use crate::RECENTS_CAP;
 use crate::keymap::{KeyAction, Keymap};
 use crate::model::Group;
+use crate::i18n::{self, Language, Locale, Strings};
 use crate::prefs::Prefs;
 use crate::theme::{IconBg, MenuStyle, Theme};
 
@@ -238,7 +239,8 @@ pub(crate) fn current_app_bundle() -> Option<PathBuf> {
 /// Download the latest DMG, mount it, and verify the app inside is notarized and
 /// signed by our Team ID. Returns the mounted, verified update or a short reason
 /// on failure. Runs entirely off the UI thread.
-pub(crate) fn download_and_verify_update() -> Result<PreparedUpdate, String> {
+pub(crate) fn download_and_verify_update(locale: Locale) -> Result<PreparedUpdate, String> {
+    let strings = i18n::strings_for(locale);
     let dir = std::env::temp_dir().join("folio-update");
     let _ = fs::create_dir_all(&dir);
     let dmg = dir.join("Folio-latest.dmg");
@@ -252,7 +254,7 @@ pub(crate) fn download_and_verify_update() -> Result<PreparedUpdate, String> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !ok {
-        return Err("couldn't download the update".to_string());
+        return Err(strings.update_download_failed.to_owned());
     }
 
     // Mount it read-only.
@@ -262,19 +264,19 @@ pub(crate) fn download_and_verify_update() -> Result<PreparedUpdate, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("couldn't mount the update".to_string());
+        return Err(strings.update_mount_failed.to_owned());
     }
     let mount = parse_hdiutil_mount(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| "couldn't find the mounted volume".to_string())?;
+        .ok_or_else(|| strings.update_volume_missing.to_owned())?;
 
     let app = mount.join("Folio.app");
     let prepared = PreparedUpdate { dmg, mount, app: app.clone() };
     if !app.exists() {
         prepared.detach();
-        return Err("the update didn't contain Folio.app".to_string());
+        return Err(strings.update_app_missing.to_owned());
     }
     // Only install a download that is genuinely, verifiably ours.
-    if let Err(e) = verify_app(&app) {
+    if let Err(e) = verify_app(&app, strings) {
         prepared.detach();
         return Err(e);
     }
@@ -283,7 +285,7 @@ pub(crate) fn download_and_verify_update() -> Result<PreparedUpdate, String> {
 
 /// Confirm `app` has a valid signature, passes Gatekeeper (i.e. is notarized),
 /// and is signed by our Team ID. Any of these failing aborts the update.
-fn verify_app(app: &Path) -> Result<(), String> {
+fn verify_app(app: &Path, strings: &Strings) -> Result<(), String> {
     let sig_ok = Command::new("codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(app)
@@ -291,7 +293,7 @@ fn verify_app(app: &Path) -> Result<(), String> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !sig_ok {
-        return Err("the update's signature was invalid".to_string());
+        return Err(strings.update_invalid_signature.to_owned());
     }
 
     let gatekeeper_ok = Command::new("spctl")
@@ -301,7 +303,7 @@ fn verify_app(app: &Path) -> Result<(), String> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !gatekeeper_ok {
-        return Err("the update wasn't notarized by Apple".to_string());
+        return Err(strings.update_not_notarized.to_owned());
     }
 
     // codesign prints the signing info to stderr.
@@ -315,7 +317,7 @@ fn verify_app(app: &Path) -> Result<(), String> {
         .lines()
         .any(|l| l.trim() == format!("TeamIdentifier={EXPECTED_TEAM_ID}"));
     if !team_matches {
-        return Err("the update was signed by an unexpected developer".to_string());
+        return Err(strings.update_unexpected_signer.to_owned());
     }
     Ok(())
 }
@@ -546,15 +548,15 @@ pub(crate) fn load_menu_style() -> MenuStyle {
     m
 }
 
-/// Persist feature prefs as `key=bool` lines.
+/// Persist preferences as `key=value` lines.
 pub(crate) fn save_prefs(p: &Prefs) {
     if let Some(file) = config_file("prefs.txt") {
         if let Some(parent) = file.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\n",
-            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\n",
+            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key()
         );
         let _ = fs::write(&file, body);
     }
@@ -673,7 +675,7 @@ pub(crate) fn load_keymap() -> Keymap {
     k
 }
 
-/// Load feature prefs, defaulting everything to off.
+/// Load saved preferences over the defaults.
 pub(crate) fn load_prefs() -> Prefs {
     let mut p = Prefs::default();
     if let Some(file) = config_file("prefs.txt") {
@@ -684,6 +686,11 @@ pub(crate) fn load_prefs() -> Prefs {
                 };
                 let on = v.trim() == "true";
                 match k.trim() {
+                    "language" => {
+                        if let Some(language) = Language::from_key(v) {
+                            p.language = language;
+                        }
+                    }
                     "terminal" => p.terminal = on,
                     "term_history" => p.term_history = on,
                     "preview" => p.preview = on,

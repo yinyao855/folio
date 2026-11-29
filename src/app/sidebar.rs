@@ -8,6 +8,7 @@ use gpui::{
     MouseButton, MouseDownEvent, point, prelude::*, px, rgb, rgba, SharedString,
 };
 
+use crate::i18n;
 use crate::config::{home_dir, save_groups, write_path_list, write_string_list};
 use crate::fs_listing::{cached_is_dir, clear_column_cache, read_subdirs};
 use crate::macos::{
@@ -266,8 +267,8 @@ impl Folio {
             .p_1()
             .rounded_md()
             .bg(rgb(t.bg))
-            .child(mode_tab("Quick Connect", ServerMode::Quick))
-            .child(mode_tab("Credentials", ServerMode::Credentials));
+            .child(mode_tab(i18n::s().quick_connect, ServerMode::Quick))
+            .child(mode_tab(i18n::s().credentials, ServerMode::Credentials));
 
         // A labeled input row for the Credentials tab.
         let field_row = |label: &'static str, cf: CredField, value: &str, secret: bool| {
@@ -315,14 +316,14 @@ impl Folio {
             ServerMode::Quick => {
                 let empty = form.addr.is_empty();
                 let shown = if empty {
-                    "smb://host/share  or  sftp://user@host".to_string()
+                    i18n::s().server_example.to_owned()
                 } else {
                     form.addr.clone()
                 };
                 let mut recent = div().flex().flex_col().gap_1();
                 if !self.server_history.is_empty() {
                     recent = recent
-                        .child(div().text_xs().text_color(rgb(t.text_dim)).child("Recent"));
+                        .child(div().text_xs().text_color(rgb(t.text_dim)).child(i18n::s().recent));
                     for u in self.server_history.iter().take(5) {
                         let target = u.clone();
                         recent = recent.child(
@@ -346,7 +347,7 @@ impl Folio {
                     .flex_col()
                     .gap_3()
                     .child(div().text_xs().text_color(rgb(t.text_muted)).child(
-                        "Address — smb://, afp://, ftp://, or sftp://user@host to browse over SSH.",
+                        i18n::s().server_address_hint,
                     ))
                     .child(
                         div()
@@ -369,16 +370,16 @@ impl Folio {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(field_row("Name (optional)", CredField::Name, &form.name, false))
-                .child(field_row("Host", CredField::Host, &form.host, false))
-                .child(field_row("Username", CredField::User, &form.user, false))
-                .child(field_row("Port (optional)", CredField::Port, &form.port, false))
-                .child(field_row("Password", CredField::Password, &form.password, true))
+                .child(field_row(i18n::s().optional_name, CredField::Name, &form.name, false))
+                .child(field_row(i18n::s().host, CredField::Host, &form.host, false))
+                .child(field_row(i18n::s().username, CredField::User, &form.user, false))
+                .child(field_row(i18n::s().optional_port, CredField::Port, &form.port, false))
+                .child(field_row(i18n::s().password, CredField::Password, &form.password, true))
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(t.text_dim))
-                        .child("Password is stored in your macOS Keychain — Tab moves between fields."),
+                        .child(i18n::s().password_keychain_hint),
                 )
                 .into_any_element(),
         };
@@ -418,7 +419,7 @@ impl Folio {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text))
-                            .child("Connect to Server"),
+                            .child(i18n::s().connect_to_server),
                     )
                     .child(tabs)
                     .child(body)
@@ -455,7 +456,7 @@ impl Folio {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(t.text_muted))
-                                    .child("Reconnect on launch"),
+                                    .child(i18n::s().reconnect_on_launch),
                             ),
                     )
                     .child(
@@ -473,7 +474,7 @@ impl Folio {
                                     .text_color(rgb(t.text))
                                     .bg(rgb(t.hover))
                                     .hover(|s| s.bg(rgb(t.selected)))
-                                    .child("Cancel")
+                                    .child(i18n::s().cancel)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.server_dialog = None;
                                         cx.notify();
@@ -489,7 +490,7 @@ impl Folio {
                                     .text_color(rgb(0xffffff))
                                     .bg(rgb(t.accent))
                                     .hover(|s| s.bg(Theme::alpha(t.accent, 0xdd)))
-                                    .child("Connect")
+                                    .child(i18n::s().connect)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.submit_server_dialog(cx);
                                     })),
@@ -556,25 +557,22 @@ impl Folio {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text))
-                            .child("Connect over SSH"),
+                            .child(i18n::s().connect_over_ssh),
                     )
                     .child(div().text_xs().text_color(rgb(t.text_muted)).child(
-                        "How should Folio authenticate to SFTP servers? You can change this \
-                         anytime in Settings \u{2192} Connections.",
+                        i18n::s().ssh_auth_prompt,
                     ))
                     .child(choice(
                         "ssh-use-system",
-                        "Use my ~/.ssh configuration",
-                        "Connect with your existing SSH keys, config aliases, and known_hosts. \
-                         Nothing is stored in the app. Recommended.",
+                        i18n::s().use_ssh_config,
+                        i18n::s().ssh_use_existing_desc,
                         true,
                         true,
                     ))
                     .child(choice(
                         "ssh-credentials",
-                        "Enter credentials per server",
-                        "Type a username and password for each server; passwords are saved in \
-                         your macOS Keychain.",
+                        i18n::s().ssh_per_server,
+                        i18n::s().ssh_per_server_desc,
                         false,
                         false,
                     )),
@@ -586,7 +584,7 @@ impl Folio {
         let t = theme();
         let name = self.group_dialog.clone().unwrap_or_default();
         let placeholder = name.is_empty();
-        let shown = if placeholder { "Group name".to_string() } else { name.clone() };
+        let shown = if placeholder { i18n::s().group_name.to_string() } else { name.clone() };
 
         div()
             .absolute()
@@ -616,7 +614,7 @@ impl Folio {
                     .border_color(rgb(t.border_strong))
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
-                    .child(div().text_color(rgb(t.text)).child("New Group"))
+                    .child(div().text_color(rgb(t.text)).child(i18n::s().new_group))
                     .child(
                         div()
                             .flex()
@@ -645,7 +643,7 @@ impl Folio {
                                     .text_color(rgb(t.text))
                                     .bg(rgb(t.hover))
                                     .hover(|s| s.bg(rgb(t.selected)))
-                                    .child("Cancel")
+                                    .child(i18n::s().cancel)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.group_dialog = None;
                                         cx.notify();
@@ -661,7 +659,7 @@ impl Folio {
                                     .text_color(rgb(0xffffff))
                                     .bg(rgb(t.accent))
                                     .hover(|s| s.bg(Theme::alpha(t.accent, 0xdd)))
-                                    .child("Create")
+                                    .child(i18n::s().create)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if let Some(name) = this.group_dialog.clone() {
                                             this.create_group(&name, cx);
@@ -681,7 +679,7 @@ impl Folio {
             SidebarTarget::Empty => {
                 if groups_on {
                     items.push(
-                        ctx_item("New Group", cx.listener(|this, _: &ClickEvent, _, cx| {
+                        ctx_item(i18n::s().new_group, cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.close_sidebar_menu(cx);
                             this.open_group_dialog(cx);
                         }))
@@ -693,7 +691,7 @@ impl Folio {
                 if let Some(ix) = self.bookmarks.iter().position(|b| *b == p) {
                     if ix > 0 {
                         items.push(
-                            ctx_item("Move Up", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            ctx_item(i18n::s().move_up, cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.close_sidebar_menu(cx);
                                 this.move_bookmark(ix, ix - 1, cx);
                             }))
@@ -702,7 +700,7 @@ impl Folio {
                     }
                     if ix + 1 < self.bookmarks.len() {
                         items.push(
-                            ctx_item("Move Down", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            ctx_item(i18n::s().move_down, cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.close_sidebar_menu(cx);
                                 this.move_bookmark(ix, ix + 1, cx);
                             }))
@@ -714,7 +712,7 @@ impl Folio {
                     }
                 }
                 items.push(
-                    ctx_item("Remove Bookmark", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().remove_bookmark, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.remove_bookmark(&p, cx);
                     }))
@@ -724,7 +722,7 @@ impl Folio {
             SidebarTarget::GroupHeader(idx) => {
                 if groups_on {
                     items.push(
-                        ctx_item("New Group", cx.listener(|this, _: &ClickEvent, _, cx| {
+                        ctx_item(i18n::s().new_group, cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.close_sidebar_menu(cx);
                             this.open_group_dialog(cx);
                         }))
@@ -733,7 +731,7 @@ impl Folio {
                     items.push(ctx_separator().into_any_element());
                 }
                 items.push(
-                    ctx_item("Delete Group", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().delete_group, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.delete_group(idx, cx);
                     }))
@@ -742,7 +740,7 @@ impl Folio {
             }
             SidebarTarget::GroupMember(idx, p) => {
                 items.push(
-                    ctx_item("Remove from Group", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().remove_from_group, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.remove_from_group(idx, &p, cx);
                     }))
@@ -752,7 +750,7 @@ impl Folio {
             SidebarTarget::Volume(p) => {
                 let open = p.clone();
                 items.push(
-                    ctx_item("Open", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().open, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.navigate_to(open.clone(), cx);
                     }))
@@ -760,7 +758,7 @@ impl Folio {
                 );
                 items.push(ctx_separator().into_any_element());
                 items.push(
-                    ctx_item("Eject", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().eject, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.eject_volume(p.clone(), cx);
                     }))
@@ -770,7 +768,7 @@ impl Folio {
             SidebarTarget::Sftp(server) => {
                 let s = server.clone();
                 items.push(
-                    ctx_item("Connect", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().connect, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.connect_sftp(s.clone(), cx);
                     }))
@@ -778,14 +776,14 @@ impl Folio {
                 );
                 let s = server.clone();
                 items.push(
-                    ctx_item("Edit\u{2026}", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().edit, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.edit_server(&s, cx);
                     }))
                     .into_any_element(),
                 );
                 let s = server.clone();
                 items.push(
-                    ctx_item("Remove", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().remove, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         if s.use_password {
                             keychain_delete_password(&s);
@@ -801,14 +799,14 @@ impl Folio {
             }
             SidebarTarget::Tab(pane, tab) => {
                 items.push(
-                    ctx_item("New Tab", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().new_tab, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.new_tab_in(pane, cx);
                     }))
                     .into_any_element(),
                 );
                 items.push(
-                    ctx_item("Duplicate Tab", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().duplicate_tab, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.duplicate_tab(pane, tab, cx);
                     }))
@@ -816,7 +814,7 @@ impl Folio {
                 );
                 items.push(ctx_separator().into_any_element());
                 items.push(
-                    ctx_item("Close Tab", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().close_tab, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.close_tab(pane, tab, cx);
                     }))
@@ -825,7 +823,7 @@ impl Folio {
                 // Only offer "Close Other Tabs" when there's more than one.
                 if self.pane(pane).tabs.len() > 1 {
                     items.push(
-                        ctx_item("Close Other Tabs", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        ctx_item(i18n::s().close_other_tabs, cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.close_sidebar_menu(cx);
                             this.close_other_tabs(pane, tab, cx);
                         }))
@@ -835,7 +833,7 @@ impl Folio {
             }
             SidebarTarget::NavBar(pane) => {
                 items.push(
-                    ctx_item("New Tab", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().new_tab, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         this.new_tab_in(pane, cx);
                     }))
@@ -845,7 +843,7 @@ impl Folio {
                 let is_remote = self.tab(pane).remote.is_some();
                 let dc = dir.clone();
                 items.push(
-                    ctx_item("Copy Path", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    ctx_item(i18n::s().copy_path, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.close_sidebar_menu(cx);
                         cx.write_to_clipboard(ClipboardItem::new_string(
                             dc.to_string_lossy().into_owned(),
@@ -857,7 +855,7 @@ impl Folio {
                 if !is_remote {
                     let dr = dir.clone();
                     items.push(
-                        ctx_item("Reveal in Finder", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        ctx_item(i18n::s().reveal_in_finder, cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.close_sidebar_menu(cx);
                             let _ = Command::new("open").arg(&dr).spawn();
                         }))
@@ -867,7 +865,7 @@ impl Folio {
             }
         }
         if items.is_empty() {
-            items.push(ctx_disabled("No actions").into_any_element());
+            items.push(ctx_disabled(i18n::s().no_actions).into_any_element());
         }
 
         div()
@@ -932,7 +930,7 @@ impl Folio {
             if target.is_dir() {
                 self.navigate_in(pane, target, cx);
             } else {
-                self.term_push(format!("cd: no such directory: {arg}"));
+                self.term_push(i18n::fmt_terminal_missing_dir(arg));
                 cx.notify();
             }
             return;
@@ -953,7 +951,7 @@ impl Folio {
                     self.term_push(line.to_string());
                 }
             }
-            Err(e) => self.term_push(format!("error: {e}")),
+            Err(e) => self.term_push(i18n::fmt_terminal_error(&e.to_string())),
         }
         // The command may have changed the directory contents.
         self.refresh_pane(pane, cx);
@@ -1114,7 +1112,7 @@ impl Folio {
                         .flex_1()
                         .min_w_0()
                         .child(if self.term_input.is_empty() && !focused {
-                            "Type a command… (cd to navigate, Tab to autocomplete)".to_string()
+                            i18n::s().terminal_placeholder.to_string()
                         } else if focused {
                             format!("{}\u{2502}", self.term_input)
                         } else {
@@ -1226,7 +1224,7 @@ impl Folio {
         }
         self.active_pane = keep_active;
         clear_column_cache();
-        self.set_notice_sticky(format!("Ejecting \u{201c}{name}\u{201d}\u{2026}"), cx);
+        self.set_notice_sticky(i18n::fmt_ejecting(&name), cx);
         cx.spawn(async move |this, cx| {
             let target = vol.clone();
             // Rescan the sidebar now rather than on the next 2 s refresh.
@@ -1239,8 +1237,8 @@ impl Folio {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(()) => this.set_notice(format!("Ejected \u{201c}{name}\u{201d}"), cx),
-                    Err(e) => this.set_notice(format!("Couldn\u{2019}t eject \u{201c}{name}\u{201d}: {e}"), cx),
+                    Ok(()) => this.set_notice(i18n::fmt_ejected(&name), cx),
+                    Err(e) => this.set_notice(i18n::fmt_eject_failed(&name, &e), cx),
                 }
                 cx.notify();
             });
@@ -1296,10 +1294,10 @@ impl Folio {
         }
     }
 
-    /// Toggle whether a sidebar section (by title) is collapsed, and persist it.
-    fn toggle_section(&mut self, title: String, cx: &mut Context<Self>) {
-        if !self.collapsed_sections.remove(&title) {
-            self.collapsed_sections.insert(title);
+    /// Toggle whether a sidebar section (by key) is collapsed, and persist it.
+    fn toggle_section(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.collapsed_sections.remove(&key) {
+            self.collapsed_sections.insert(key);
         }
         let list: Vec<String> = self.collapsed_sections.iter().cloned().collect();
         write_string_list("collapsed_sections.txt", &list);
@@ -1310,14 +1308,15 @@ impl Folio {
     /// section, plus an optional trailing element (e.g. the Bookmarks "+").
     fn section_header_el(
         &self,
-        title: &'static str,
+        key: &str,
+        label: &str,
         trailing: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let t = theme();
-        let is_col = self.collapsed_sections.contains(title);
+        let is_col = self.collapsed_sections.contains(key);
         let arrow = if is_col { "▸" } else { "▾" };
-        let title_owned = title.to_string();
+        let key = key.to_owned();
         let mut row = div()
             .flex()
             .items_center()
@@ -1327,7 +1326,7 @@ impl Folio {
             .pb_1()
             .child(
                 div()
-                    .id(SharedString::from(format!("sec-{title}")))
+                    .id(SharedString::from(format!("sec-{key}")))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1336,9 +1335,9 @@ impl Folio {
                     .text_color(rgb(t.text_dim))
                     .hover(|s| s.text_color(rgb(t.text)))
                     .child(div().w(px(10.0)).child(arrow.to_string()))
-                    .child(title.to_string())
+                    .child(label.to_owned())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_section(title_owned.clone(), cx);
+                        this.toggle_section(key.clone(), cx);
                     })),
             );
         if let Some(tr) = trailing {
@@ -1471,14 +1470,14 @@ impl Folio {
         cx: &Context<Self>,
     ) {
         let root = self.active_tab().current_dir.clone();
-        items.push(self.section_header_el("WATERFALL", None, cx));
+        items.push(self.section_header_el("WATERFALL", i18n::s().sidebar_waterfall, None, cx));
         if self.collapsed_sections.contains("WATERFALL") {
             return;
         }
         let mut rows: Vec<AnyElement> = Vec::new();
         self.waterfall_rows(&root, 0, key, current, &mut rows, cx);
         if rows.is_empty() {
-            items.push(empty_hint("No subfolders").into_any_element());
+            items.push(empty_hint(i18n::s().no_subfolders).into_any_element());
         } else {
             items.append(&mut rows);
         }
@@ -1572,7 +1571,8 @@ impl Folio {
     fn begin_section(
         &self,
         items: &mut Vec<AnyElement>,
-        title: &'static str,
+        key: &str,
+        label: &str,
         sidebar_collapsed: bool,
         cx: &Context<Self>,
     ) -> bool {
@@ -1580,8 +1580,8 @@ impl Folio {
             push_divider(items);
             return true;
         }
-        items.push(self.section_header_el(title, None, cx));
-        !self.collapsed_sections.contains(title)
+        items.push(self.section_header_el(key, label, None, cx));
+        !self.collapsed_sections.contains(key)
     }
 
     pub(super) fn render_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1607,7 +1607,7 @@ impl Folio {
                 .text_color(rgb(theme().text_dim))
                 .hover(|s| s.text_color(rgb(theme().text)))
                 .child(chevron)
-                .tooltip(tip(if collapsed { "Expand sidebar" } else { "Collapse sidebar" }))
+                .tooltip(tip(if collapsed { i18n::s().expand_sidebar } else { i18n::s().collapse_sidebar }))
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     let mut np = prefs();
                     np.sidebar_collapsed = !np.sidebar_collapsed;
@@ -1618,8 +1618,8 @@ impl Folio {
         );
 
         // --- Favorites (Applications, Documents, …) ---
-        if self.begin_section(&mut items, "FAVORITES", collapsed, cx) {
-            for (label, slug) in SIDEBAR_FAVORITES {
+        if self.begin_section(&mut items, "FAVORITES", i18n::s().sidebar_favorites, collapsed, cx) {
+            for slug in SIDEBAR_FAVORITES {
                 let path = fav_path(slug);
                 if !cached_is_dir(&path) {
                     continue;
@@ -1628,7 +1628,7 @@ impl Folio {
                     &mut items,
                     cx,
                     &mut key,
-                    label.to_string(),
+                    i18n::favorite_display(slug).to_owned(),
                     fav_key(slug),
                     path,
                     current,
@@ -1653,7 +1653,7 @@ impl Folio {
                     .text_color(rgb(theme().text_dim))
                     .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
                     .child("+")
-                    .tooltip(tip("Pin current folder"))
+                    .tooltip(tip(i18n::s().pin_current_folder))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.add_bookmark(cx);
                     }))
@@ -1668,18 +1668,18 @@ impl Folio {
                 .text_color(rgb(theme().text_dim))
                 .hover(|s| s.text_color(rgb(theme().text)))
                 .child("+")
-                .tooltip(tip("Pin current folder"))
+                .tooltip(tip(i18n::s().pin_current_folder))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.add_bookmark(cx);
                 }))
                 .into_any_element();
-            items.push(self.section_header_el("BOOKMARKS", Some(plus), cx));
+            items.push(self.section_header_el("BOOKMARKS", i18n::s().sidebar_bookmarks, Some(plus), cx));
             !self.collapsed_sections.contains("BOOKMARKS")
         };
         if show_bookmarks {
             if self.bookmarks.is_empty() {
                 if !collapsed {
-                    items.push(empty_hint("Click + to pin a folder").into_any_element());
+                    items.push(empty_hint(i18n::s().pin_folder_hint).into_any_element());
                 }
             } else {
                 for (i, p) in self.bookmarks.iter().enumerate() {
@@ -1746,7 +1746,7 @@ impl Folio {
                 );
                 if !is_col {
                     if g.paths.is_empty() {
-                        items.push(empty_hint("Right-click a file to add it").into_any_element());
+                        items.push(empty_hint(i18n::s().add_to_group_hint).into_any_element());
                     } else {
                         for p in &g.paths {
                             push_group_member(&mut items, cx, &mut key, gidx, p.clone(), current, false);
@@ -1758,10 +1758,10 @@ impl Folio {
 
         // --- Recents (count is user-configurable; 0 hides the section) ---
         let recent_limit = prefs().recent_limit;
-        if recent_limit > 0 && self.begin_section(&mut items, "RECENTS", collapsed, cx) {
+        if recent_limit > 0 && self.begin_section(&mut items, "RECENTS", i18n::s().sidebar_recents, collapsed, cx) {
             if self.recents.is_empty() {
                 if !collapsed {
-                    items.push(empty_hint("No recent folders").into_any_element());
+                    items.push(empty_hint(i18n::s().no_recent_folders).into_any_element());
                 }
             } else {
                 for p in self.recents.iter().take(recent_limit) {
@@ -1781,7 +1781,7 @@ impl Folio {
 
         // --- Cloud (Dropbox, Google Drive, iCloud, …) ---
         let (cloud, volumes) = sidebar_locations();
-        if !cloud.is_empty() && self.begin_section(&mut items, "CLOUD", collapsed, cx) {
+        if !cloud.is_empty() && self.begin_section(&mut items, "CLOUD", i18n::s().sidebar_cloud, collapsed, cx) {
             for (label, path) in cloud {
                 let icon_key = path.to_string_lossy().into_owned();
                 push_nav(&mut items, cx, &mut key, label, icon_key, path, current, collapsed);
@@ -1789,7 +1789,7 @@ impl Folio {
         }
 
         // --- Servers (the Mac, mounted volumes/shares, Connect to Server) ---
-        if self.begin_section(&mut items, "SERVERS", collapsed, cx) {
+        if self.begin_section(&mut items, "SERVERS", i18n::s().sidebar_servers, collapsed, cx) {
             // Servers holds real servers/shares: mounted (browseable) volumes,
             // saved SFTP servers, and Connect to Server. The boot disk and home
             // live in Favorites, so they aren't duplicated here.
@@ -1857,10 +1857,10 @@ impl Folio {
                     .py_1()
                     .gap_2()
                     .child(div().w(px(16.0)).flex().justify_center().child("🌐"))
-                    .child("Connect to Server…")
+                    .child(i18n::s().connect_to_server_menu)
             };
             items.push(
-                base.tooltip(tip("Connect to Server…"))
+                base.tooltip(tip(i18n::s().connect_to_server_menu))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_server_dialog(cx);
                     }))
