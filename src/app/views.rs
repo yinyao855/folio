@@ -898,6 +898,7 @@ impl Folio {
                                         row_key,
                                         false,
                                         false,       // ".." is never the menu target
+                                        false,       // ".." is never cut
                                         widths,
                                         icon,
                                         true,        // accepts drops (move into parent)
@@ -1008,6 +1009,7 @@ impl Folio {
                                     row_key,
                                     is_selected,
                                     ctx_active,
+                                    this.is_cut_path(&target),
                                     widths,
                                     icon,
                                     is_dir,            // folders accept drops
@@ -1148,7 +1150,8 @@ impl Folio {
                                 let target = base_dir.join(&name);
                                 let selected = tab.selection.contains(&target);
                                 let ctx_active = this.is_ctx_target(&target);
-                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, cell_w, cx));
+                                let is_cut = this.is_cut_path(&target);
+                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, is_cut, cell_w, cx));
                             }
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
                         }
@@ -1187,7 +1190,8 @@ impl Folio {
                     || anchor.as_deref() == Some(target.as_path())
                     || tab.selection.contains(&target);
                 let ctx_active = self.is_ctx_target(&target);
-                rows.push(column_row(pane, i, &e.name, target, e.is_dir, selected, ctx_active, cx));
+                let is_cut = self.is_cut_path(&target);
+                rows.push(column_row(pane, i, &e.name, target, e.is_dir, selected, ctx_active, is_cut, cx));
             }
             let vscroll = col_scroll(pane, i);
             let thumb = static_scrollbar_thumb(&vscroll);
@@ -1288,6 +1292,7 @@ impl Folio {
             strip.push(
                 div()
                     .id(SharedString::from(format!("film:{}", target.to_string_lossy())))
+                    .when(self.is_cut_path(&target), |d| d.opacity(0.45))
                     .flex_none()
                     .w(px(80.0))
                     .flex()

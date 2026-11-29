@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::app::file_ops::plan_paste_items;
 use crate::fs_listing::{
     AnchorFallback, fallback_anchor, fingerprint, folder_size_lookup, folder_size_store,
     FolderWatcher, FsBatch, info_cache_insert, invalidate_path_caches, Lru, NatKey,
@@ -11,14 +12,14 @@ use crate::fs_listing::{
 };
 use crate::fs_ops::{
     c_path, ConflictPolicy, copy_item, CopyCtx, JobProgress, keep_both_name, remove_staged,
-    rename_excl, rename_no_clobber, reverse_steps, revert_renames, run_transfer, STAGE_PREFIX,
+    place, rename_excl, rename_no_clobber, reverse_steps, revert_renames, run_transfer, run_transfer_plan, STAGE_PREFIX,
     sweep_stale_partials, TEST_BEFORE_DELETE, TEST_FORCE_EXDEV, TEST_NO_CLONE, TEST_TRASH,
-    transfer_undo_op, TransferKind, trash_unchanged, tree_stamp, UndoOp, zip_command,
+    transfer_undo_op, TransferItem, TransferKind, trash_unchanged, tree_stamp, UndoOp, zip_command,
 };
 use crate::keymap::{KeyAction, Keymap, pretty_keystroke};
 use crate::macos::run_with_deadline;
 use crate::model::{
-    BatchMode, BatchRename, ColumnWidths, Entry, group_digits, group_entries_by_kind, menu_layout,
+    BatchMode, BatchRename, ClipboardMode, ColumnWidths, Entry, FileClipboard, group_digits, group_entries_by_kind, menu_layout,
     MENU_ROW_H, MenuNode, mode_string, path_label, RowRef, SortKey, Tab, ViewMode,
 };
 use crate::prefs::{
@@ -52,6 +53,201 @@ fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
+}
+
+#[test]
+fn transfer_replace_file_and_dir_same_and_cross_volume() {
+    let root = scratch("replace");
+    let trash = root.join("trash");
+    fs::create_dir(&trash).unwrap();
+    TEST_TRASH.with(|slot| *slot.borrow_mut() = Some(trash.clone()));
+
+    for (name, kind, force_exdev) in [
+        ("rename", TransferKind::Move, false),
+        ("cross-volume", TransferKind::Move, true),
+        ("copy", TransferKind::Copy, false),
+    ] {
+        let src = root.join(name).join("src");
+        let dest = root.join(name).join("dest");
+        fs::create_dir_all(src.join("folder")).unwrap();
+        fs::create_dir_all(dest.join("folder")).unwrap();
+        fs::write(src.join("file"), "new file").unwrap();
+        fs::write(src.join("folder/new"), "new folder").unwrap();
+        fs::write(dest.join("file"), "old file").unwrap();
+        fs::write(dest.join("folder/old"), "old folder").unwrap();
+        let pairs = ["file", "folder"].map(|name| (src.join(name), dest.join(name)));
+
+        TEST_FORCE_EXDEV.set(force_exdev);
+        let out = run_transfer(&pairs, kind, ConflictPolicy::Replace, &JobProgress::default());
+        TEST_FORCE_EXDEV.set(false);
+        assert!(out.err.is_none(), "{name}: {:?}", out.err);
+        assert_eq!(out.placed.len(), 2);
+        assert_eq!(fs::read_to_string(dest.join("file")).unwrap(), "new file");
+        assert_eq!(fs::read_to_string(dest.join("folder/new")).unwrap(), "new folder");
+        assert!(!dest.join("folder/old").exists());
+        assert_eq!(src.join("file").exists(), kind == TransferKind::Copy);
+        assert_eq!(src.join("folder").exists(), kind == TransferKind::Copy);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+    }
+    TEST_TRASH.with(|slot| *slot.borrow_mut() = None);
+    let trashed: Vec<_> = fs::read_dir(&trash).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(trashed.iter().filter(|p| fs::read_to_string(p).is_ok_and(|s| s == "old file")).count(), 3);
+    assert_eq!(trashed.iter().filter(|p| fs::read_to_string(p.join("old")).is_ok_and(|s| s == "old folder")).count(), 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn transfer_replace_rolls_back_if_source_missing() {
+    let root = scratch("replace-rollback");
+    let src = root.join("source");
+    let dest = root.join("existing");
+    fs::write(&src, "new").unwrap();
+    fs::write(&dest, "original").unwrap();
+    let mut attempts = 0;
+    let err = place(&src, &dest, ConflictPolicy::Replace, crate::i18n::Locale::En, |target| {
+        attempts += 1;
+        if attempts == 2 {
+            assert!(!dest.exists());
+            fs::remove_file(&src).unwrap();
+        }
+        rename_excl(&src, target)
+    }).unwrap_err();
+    assert_eq!(attempts, 2);
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    let out = run_transfer(&[(src, dest.clone())], TransferKind::Move, ConflictPolicy::Replace, &JobProgress::default());
+    assert!(out.placed.is_empty());
+    assert!(out.err.is_some());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+
+    let src = root.join("another-source");
+    fs::write(&src, "new").unwrap();
+    let mut attempts = 0;
+    let err = place(&src, &dest, ConflictPolicy::Replace, crate::i18n::Locale::En, |target| {
+        attempts += 1;
+        if attempts == 2 {
+            fs::write(target, "racing item").unwrap();
+        }
+        rename_excl(&src, target)
+    }).unwrap_err();
+    let backup = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".folio-replace-"))
+        .unwrap();
+    assert!(err.to_string().contains(backup.to_str().unwrap()));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "racing item");
+    assert_eq!(fs::read_to_string(&src).unwrap(), "new");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn transfer_plan_mixed_policies() {
+    let root = scratch("mixed-transfer-policies");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dest).unwrap();
+    let items = [
+        ("skip.txt", ConflictPolicy::Skip),
+        ("keep.txt", ConflictPolicy::KeepBoth),
+        ("replace.txt", ConflictPolicy::Replace),
+    ].map(|(name, policy)| {
+        let item = TransferItem { src: src.join(name), dest: dest.join(name), policy };
+        fs::write(&item.src, "incoming").unwrap();
+        fs::write(&item.dest, "existing").unwrap();
+        item
+    });
+    let out = run_transfer_plan(&items, TransferKind::Copy, &JobProgress::default());
+    assert!(out.err.is_some());
+    assert_eq!(out.placed.into_iter().map(|p| p.dest).collect::<Vec<_>>(),
+        [dest.join("keep 2.txt"), dest.join("replace.txt")]);
+    assert_eq!(fs::read_to_string(dest.join("skip.txt")).unwrap(), "existing");
+    assert_eq!(fs::read_to_string(dest.join("keep.txt")).unwrap(), "existing");
+    assert_eq!(fs::read_to_string(dest.join("keep 2.txt")).unwrap(), "incoming");
+    assert_eq!(fs::read_to_string(dest.join("replace.txt")).unwrap(), "incoming");
+    assert!(items.iter().all(|item| item.src.exists()));
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 4);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn paste_plan_same_dir_and_conflicts() {
+    let root = scratch("plan-paste");
+    let dest = root.join("dest");
+    let a = root.join("a");
+    let b = root.join("b");
+    for dir in [&dest, &a, &b] {
+        fs::create_dir(dir).unwrap();
+    }
+    let same_dir = dest.join("same");
+    let first = a.join("duplicate");
+    let second = b.join("duplicate");
+    let existing = a.join("existing");
+    fs::write(&same_dir, "same folder").unwrap();
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    fs::create_dir(&existing).unwrap();
+    std::os::unix::fs::symlink("nowhere", dest.join("existing")).unwrap();
+
+    let srcs = [dest.clone(), root.clone(), same_dir.clone(), first.clone(), second.clone(), existing.clone()];
+    let plan = plan_paste_items(&srcs, &dest, TransferKind::Move);
+    assert_eq!(plan.skipped_same_dir, 1);
+    assert_eq!(plan.ready.len(), 1);
+    assert_eq!(plan.ready[0].src, first);
+    assert_eq!(plan.ready[0].policy, ConflictPolicy::Skip);
+    assert_eq!(plan.conflicts.len(), 2);
+    assert_eq!(plan.conflicts[0].src, second);
+    assert_eq!(plan.conflicts[0].dest, dest.join("duplicate"));
+    assert_eq!(plan.conflicts[0].src_size, Some(6));
+    assert_eq!(plan.conflicts[0].dest_size, Some(5));
+    assert!(plan.conflicts[0].src_modified.is_some());
+    assert!(plan.conflicts[0].dest_modified.is_some());
+    assert_eq!(plan.conflicts[1].src, existing);
+    assert!(plan.conflicts[1].src_is_dir);
+    assert!(!plan.conflicts[1].dest_is_dir);
+
+    let exact = a.join("same 2");
+    fs::write(&exact, "exact name").unwrap();
+    let plan = plan_paste_items(&[same_dir.clone(), exact], &dest, TransferKind::Copy);
+    assert_eq!(plan.skipped_same_dir, 0);
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(plan.ready.len(), 2);
+    assert_eq!(plan.ready[1].src, same_dir);
+    assert_eq!(plan.ready[1].policy, ConflictPolicy::KeepBoth);
+    let out = run_transfer_plan(&plan.ready, TransferKind::Copy, &JobProgress::default());
+    assert!(out.err.is_none(), "{:?}", out.err);
+    assert_eq!(out.placed[0].dest, dest.join("same 2"));
+    assert_eq!(out.placed[1].dest, dest.join("same 3"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clipboard_cut_state_and_cancel() {
+    let first = PathBuf::from("/folder/first");
+    let second = PathBuf::from("/folder/second");
+    let paths = vec![first.clone(), second.clone()];
+    let cut = FileClipboard::new(ClipboardMode::Cut, paths.clone(), 10);
+    assert!(cut.is_cut_path(&first));
+    assert!(cut.is_cut_path(&second));
+    assert!(!cut.is_cut_path(Path::new("/folder")));
+    assert_eq!(cut.paths, paths);
+    assert!(cut.is_current_cut(10));
+    assert!(!cut.is_current_cut(11));
+
+    let mut clipboard = Some(cut.clone());
+    assert!(FileClipboard::clear_cut(&mut clipboard));
+    assert!(clipboard.is_none());
+    assert!(!FileClipboard::clear_cut(&mut clipboard));
+
+    let mut clipboard = Some(cut);
+    assert!(clipboard.as_ref().unwrap().is_cut_path(&first));
+    clipboard = Some(FileClipboard::new(ClipboardMode::Copy, paths, 11));
+    assert!(!clipboard.as_ref().unwrap().is_cut_path(&first));
+    assert!(!clipboard.as_ref().unwrap().is_current_cut(11));
+    assert!(!FileClipboard::clear_cut(&mut clipboard));
+    assert_eq!(clipboard.unwrap().mode, ClipboardMode::Copy);
 }
 
 fn entry(name: &str, is_dir: bool, size: u64, modified: Option<SystemTime>) -> Entry {

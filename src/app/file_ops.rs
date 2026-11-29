@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, div, KeyDownEvent, MouseButton,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, div, FontWeight, KeyDownEvent, MouseButton,
     prelude::*, px, relative, rgb, Window,
 };
 
@@ -18,18 +18,19 @@ use crate::fs_listing::{
 };
 use crate::fs_ops::{
     archive_extract_command, archive_suffix, ConflictPolicy, FileJob, JobProgress, push_capped,
-    Record, rename_excl, rename_no_clobber, reverse_steps, revert_renames, run_transfer,
-    transfer_undo_op, TransferKind, trash_path, trash_unchanged, tree_size_count, tree_stamp,
+    Record, rename_excl, rename_no_clobber, reverse_steps, revert_renames, run_transfer_plan,
+    transfer_undo_op, TransferItem, TransferKind, trash_path, trash_unchanged, tree_size_count, tree_stamp,
     UndoEntry, UndoOp, unique_child, zip_command,
 };
 use crate::keymap::{char_byte, next_word_boundary, prev_word_boundary};
 use crate::macos::{
     cached_dataless, cloud_busy_count, cloud_fingerprint, cloud_kind, cloud_provider_name,
     CLOUDCTL_DEADLINE, cloudctl_path, collect_cloud_files, fingerprint_diff, icon_element_sized,
-    pasteboard_file_paths, removebg_path, run_with_deadline,
+    pasteboard_change_count, pasteboard_file_paths, removebg_path, run_with_deadline,
 };
 use crate::model::{
-    BatchMode, BatchRename, CloudSync, format_size, group_digits, InfoPanel,
+    BatchMode, BatchRename, CloudSync, ConflictDialog, ConflictEntry,
+    format_date, format_size, group_digits, InfoPanel,
     mode_string, path_label, Rename, RENAME_ERR_COLOR, ViewMode,
 };
 use crate::prefs::prefs;
@@ -38,6 +39,57 @@ use crate::sftp::{sftp_delete, sftp_rename};
 use crate::theme::theme;
 use crate::ui_widgets::modal_backdrop;
 use super::Folio;
+
+#[derive(Default)]
+pub(crate) struct PastePlan {
+    pub(crate) ready: Vec<TransferItem>,
+    pub(crate) conflicts: Vec<ConflictEntry>,
+    pub(crate) skipped_same_dir: usize,
+}
+
+pub(crate) fn plan_paste_items(srcs: &[PathBuf], dest_dir: &Path, kind: TransferKind) -> PastePlan {
+    let mut plan = PastePlan::default();
+    let mut queued = HashMap::<PathBuf, &Path>::new();
+    for src in srcs {
+        if dest_dir.starts_with(src) {
+            continue;
+        }
+        let Some(name) = src.file_name() else { continue };
+        let dest = dest_dir.join(name);
+        let same_dir = src.parent() == Some(dest_dir);
+        if same_dir && kind == TransferKind::Move {
+            plan.skipped_same_dir += 1;
+            continue;
+        }
+        let policy = if same_dir {
+            ConflictPolicy::KeepBoth
+        } else {
+            let existing = fs::symlink_metadata(&dest).ok();
+            let prior = queued.get(&dest);
+            if existing.is_some() || prior.is_some() {
+                let source = fs::symlink_metadata(src).ok();
+                let existing = existing.or_else(|| prior.and_then(|p| fs::symlink_metadata(p).ok()));
+                plan.conflicts.push(ConflictEntry {
+                    src: src.clone(),
+                    dest,
+                    src_is_dir: source.as_ref().is_some_and(fs::Metadata::is_dir),
+                    src_size: source.as_ref().map(fs::Metadata::len),
+                    src_modified: source.and_then(|md| md.modified().ok()),
+                    dest_is_dir: existing.as_ref().is_some_and(fs::Metadata::is_dir),
+                    dest_size: existing.as_ref().map(fs::Metadata::len),
+                    dest_modified: existing.and_then(|md| md.modified().ok()),
+                });
+                continue;
+            }
+            ConflictPolicy::Skip
+        };
+        queued.entry(dest.clone()).or_insert(src);
+        plan.ready.push(TransferItem { src: src.clone(), dest, policy });
+    }
+    // Place exact names before same-folder duplicates pick their suffixes.
+    plan.ready.sort_by_key(|item| item.policy == ConflictPolicy::KeepBoth);
+    plan
+}
 
 
 impl Folio {
@@ -244,12 +296,38 @@ impl Folio {
         record: Record,
         cx: &mut Context<Self>,
     ) {
+        let items = pairs.into_iter().map(|(src, dest)| TransferItem { src, dest, policy }).collect();
+        self.start_transfer_job(items, kind, label, record, None, cx);
+    }
+
+    fn start_transfer_plan(
+        &mut self,
+        _pane: usize,
+        dest_dir: PathBuf,
+        items: Vec<TransferItem>,
+        kind: TransferKind,
+        label: String,
+        record: Record,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_transfer_job(items, kind, label, record, Some(dest_dir), cx);
+    }
+
+    fn start_transfer_job(
+        &mut self,
+        items: Vec<TransferItem>,
+        kind: TransferKind,
+        label: String,
+        record: Record,
+        select_in: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let (id, prog) = self.begin_file_job(label, cx);
         cx.spawn(async move |this, cx| {
             let as_placed = matches!(record, Record::Revert { as_placed: true, .. });
             let out = cx
                 .background_spawn(async move {
-                    let mut out = run_transfer(&pairs, kind, policy, &prog);
+                    let mut out = run_transfer_plan(&items, kind, &prog);
                     if as_placed {
                         for p in &mut out.placed {
                             p.stamp.get_or_insert_with(|| tree_stamp(&p.dest));
@@ -261,6 +339,15 @@ impl Folio {
             let _ = this.update(cx, |this, cx| {
                 this.jobs.retain(|j| j.id != id);
                 if !out.placed.is_empty() {
+                    if let Some(dest_dir) = select_in {
+                        let placed_paths: Vec<_> = out.placed.iter().map(|p| p.dest.clone()).collect();
+                        for pane in &mut this.panes {
+                            let tab = pane.active_tab_mut();
+                            if !tab.settings && tab.remote.is_none() && tab.current_dir == dest_dir {
+                                tab.pending_select = Some(placed_paths.clone());
+                            }
+                        }
+                    }
                     let n = out.placed.len();
                     let op = transfer_undo_op(kind, out.placed, as_placed);
                     match record {
@@ -1769,13 +1856,144 @@ impl Folio {
         }
     }
 
-    /// Paste the pasteboard's files into `dir` (background copy, then refresh).
-    pub(super) fn paste_into(&mut self, _pane: usize, dir: PathBuf, cx: &mut Context<Self>) {
-        let srcs = pasteboard_file_paths();
-        if srcs.is_empty() {
+    pub(super) fn paste_into(&mut self, pane: usize, dir: PathBuf, cx: &mut Context<Self>) {
+        self.paste_into_pane(pane, dir, false, cx);
+    }
+
+    pub(super) fn paste_into_pane(&mut self, pane: usize, dest_dir: PathBuf, force_move: bool, cx: &mut Context<Self>) {
+        if self.tab(pane).remote.is_some() || !dest_dir.is_dir() {
             return;
         }
-        self.copy_items(dir, srcs, cx);
+        let pb_paths = pasteboard_file_paths();
+        let change_count = pasteboard_change_count();
+        let active_cut = self.clipboard.as_ref()
+            .filter(|clip| clip.is_current_cut(change_count));
+        let clear_cut_on_start = active_cut.is_some();
+        let srcs = if let Some(clip) = active_cut {
+            clip.paths.clone()
+        } else {
+            self.clear_cut_clipboard(cx);
+            pb_paths
+        };
+        if srcs.is_empty() {
+            self.set_notice(i18n::s().nothing_to_paste.into(), cx);
+            return;
+        }
+        let kind = if force_move || clear_cut_on_start { TransferKind::Move } else { TransferKind::Copy };
+        let PastePlan { ready, conflicts, skipped_same_dir } = plan_paste_items(&srcs, &dest_dir, kind);
+        if ready.is_empty() && conflicts.is_empty() {
+            if kind == TransferKind::Move && skipped_same_dir > 0 {
+                self.clear_cut_clipboard(cx);
+                self.set_notice(i18n::s().already_in_folder.into(), cx);
+            }
+            return;
+        }
+        if conflicts.is_empty() {
+            if clear_cut_on_start {
+                self.clear_cut_clipboard(cx);
+            }
+            let label = i18n::fmt_transfer_label(kind == TransferKind::Move, ready.len(), &path_label(&dest_dir));
+            self.start_transfer_plan(pane, dest_dir, ready, kind, label, Record::Fresh, cx);
+        } else {
+            self.conflict_dialog = Some(ConflictDialog {
+                pane, dest_dir, kind, clear_cut_on_start, ready, conflicts, index: 0, apply_all: false,
+            });
+            cx.notify();
+        }
+    }
+
+    fn resolve_conflict(&mut self, choice: ConflictPolicy, cx: &mut Context<Self>) {
+        let Some(mut dialog) = self.conflict_dialog.take() else { return };
+        let end = if dialog.apply_all { dialog.conflicts.len() } else { dialog.index + 1 };
+        if choice != ConflictPolicy::Skip {
+            dialog.ready.extend(dialog.conflicts[dialog.index..end].iter().map(|entry| TransferItem {
+                src: entry.src.clone(), dest: entry.dest.clone(), policy: choice,
+            }));
+        }
+        if end < dialog.conflicts.len() {
+            dialog.index = end;
+            self.conflict_dialog = Some(dialog);
+        } else {
+            if dialog.clear_cut_on_start {
+                self.clear_cut_clipboard(cx);
+            }
+            if dialog.ready.is_empty() {
+                self.set_notice(i18n::s().paste_skipped.into(), cx);
+            } else {
+                let label = i18n::fmt_transfer_label(
+                    dialog.kind == TransferKind::Move, dialog.ready.len(), &path_label(&dialog.dest_dir),
+                );
+                self.start_transfer_plan(dialog.pane, dialog.dest_dir, dialog.ready, dialog.kind, label, Record::Fresh, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_conflict_dialog(&mut self, cx: &mut Context<Self>) {
+        self.conflict_dialog = None;
+        cx.notify();
+    }
+
+    pub(super) fn render_conflict_dialog(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let s = i18n::s();
+        let dialog = self.conflict_dialog.as_ref().expect("only when open");
+        let entry = &dialog.conflicts[dialog.index];
+        let details = |label, is_dir, size: Option<u64>, modified| {
+            div()
+                .flex_1().min_w_0().p_3().rounded_md().bg(rgb(t.hover))
+                .flex().flex_col().gap_1().text_xs().text_color(rgb(t.text_muted))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(label))
+                .child(div().child(s.size).child(" · ").child(size.map_or_else(|| "--".into(), |size| format_size(is_dir, size))))
+                .child(div().child(s.modified).child(" · ").child(format_date(modified)))
+        };
+        let button = |id, label, choice| {
+            div().id(id).px_3().py_1().rounded_md().cursor_pointer()
+                .bg(rgb(t.hover)).hover(|s| s.bg(rgb(t.selected)))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(choice) = choice {
+                        this.resolve_conflict(choice, cx);
+                    } else {
+                        this.cancel_conflict_dialog(cx);
+                    }
+                }))
+        };
+
+        modal_backdrop(cx.listener(|this, _, _, cx| this.cancel_conflict_dialog(cx)))
+            .child(
+                div()
+                    .w(px(480.0)).max_w_full().flex().flex_col().gap_4().p_5()
+                    .rounded_lg().bg(rgb(t.surface)).border_1().border_color(rgb(t.border_strong)).shadow_lg()
+                    .text_color(rgb(t.text))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                    .child(div().flex().justify_between().items_center()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(s.conflict_title))
+                        .child(div().text_xs().text_color(rgb(t.text_muted))
+                            .child(i18n::fmt_conflict_progress(dialog.index + 1, dialog.conflicts.len()))))
+                    .child(div().text_sm().child(i18n::fmt_conflict_message(&path_label(&entry.dest))))
+                    .child(div().flex().gap_2()
+                        .child(details(s.conflict_source, entry.src_is_dir, entry.src_size, entry.src_modified))
+                        .child(details(s.conflict_existing, entry.dest_is_dir, entry.dest_size, entry.dest_modified)))
+                    .when(dialog.index + 1 < dialog.conflicts.len(), |card| card.child(
+                        div().id("paste-apply-all").flex().items_center().gap_2().cursor_pointer().text_sm()
+                            .child(div().size(px(15.0)).rounded_sm().border_1().border_color(rgb(t.border_strong))
+                                .flex().items_center().justify_center()
+                                .when(dialog.apply_all, |check| check.bg(rgb(t.accent)).text_color(rgb(t.bg)).child("✓")))
+                            .child(s.conflict_apply_all)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(dialog) = this.conflict_dialog.as_mut() {
+                                    dialog.apply_all = !dialog.apply_all;
+                                    cx.notify();
+                                }
+                            })),
+                    ))
+                    .child(div().flex().justify_end().flex_wrap().gap_2().text_sm()
+                        .child(button("paste-cancel", s.cancel, None))
+                        .child(button("paste-skip", s.conflict_skip, Some(ConflictPolicy::Skip)))
+                        .child(button("paste-keep", s.conflict_keep_both, Some(ConflictPolicy::KeepBoth)))
+                        .child(button("paste-replace", s.conflict_replace, Some(ConflictPolicy::Replace)))),
+            )
     }
 
     /// Compress one entry (ditto, like before) or several into one Archive.zip.

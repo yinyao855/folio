@@ -1,6 +1,6 @@
 mod navigation;
 mod tabs;
-mod file_ops;
+pub(crate) mod file_ops;
 mod context_menu;
 mod palette;
 mod preview_ui;
@@ -9,7 +9,7 @@ mod views;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -37,11 +37,11 @@ use crate::fs_listing::{dir_sig, FolderWatcher, forget_column_listing, FsBatch, 
 use crate::fs_ops::{FileJob, UndoEntry};
 use crate::keymap::{KeymapGlobal, set_active_keymap, utf16_at};
 use crate::macos::{
-    decode_icon, ensure_base_icons, ensure_dynamic_sidebar_icons, ensure_sidebar_icons,
+    copy_files_to_pasteboard, decode_icon, ensure_base_icons, ensure_dynamic_sidebar_icons, ensure_sidebar_icons,
     folder_dir_path, ICON_CACHE, icon_key, icon_tiff, rescan_sidebar_now,
 };
 use crate::model::{
-    BatchRename, ColumnWidths, ContextMenu, FOLDER_KEY, format_size, Group, InfoPanel,
+    BatchRename, ClipboardMode, ColumnWidths, ConflictDialog, ContextMenu, FileClipboard, FOLDER_KEY, format_size, Group, InfoPanel,
     items_label, PaletteItem, Pane, Rename, Resize, ScrollDrag, SidebarTarget, SPLIT_ANIM_MS, Tab,
     TAB_DRAG_LIVE, TabDrag, TextField, TITLEBAR_H, ViewMode,
 };
@@ -130,6 +130,7 @@ pub(crate) struct Folio {
     sort_menu: Option<(usize, f32, f32)>,
     /// Pending "move to Trash" confirmation: (pane, paths).
     confirm_delete: Option<(usize, Vec<PathBuf>)>,
+    conflict_dialog: Option<ConflictDialog>,
     /// Monotonic counter tagging each directory load (for stale-result guards).
     next_load_gen: u64,
     /// Live FSEvents watching of the shown folders (`None` if it couldn't start;
@@ -216,7 +217,7 @@ pub(crate) struct Folio {
     batch_rename: Option<BatchRename>,
     /// Items put on the pasteboard by ⌘X: a paste of the same items moves
     /// them instead of copying.
-    clipboard_cut: Option<Vec<PathBuf>>,
+    clipboard: Option<FileClipboard>,
     /// The pending delete confirmation is "Delete Immediately" (no Trash).
     delete_permanent: bool,
     /// Where a ⇧-arrow range selection started: (pane, item).
@@ -544,6 +545,7 @@ impl Folio {
             rename: None,
             sort_menu: None,
             confirm_delete: None,
+            conflict_dialog: None,
             next_load_gen: 0,
             watcher,
             watch_dirs: Vec::new(),
@@ -586,7 +588,7 @@ impl Folio {
             saved_session: String::new(),
             info_panel: None,
             batch_rename: None,
-            clipboard_cut: None,
+            clipboard: None,
             delete_permanent: false,
             kb_pivot: None,
             shortcut_help: None,
@@ -752,7 +754,9 @@ impl Folio {
             let bytes = (bytes > 0).then(|| format_size(false, bytes));
             i18n::fmt_selected_summary(folders, files, sel, bytes.as_deref(), total)
         };
-        let clip = self.clipboard_cut.as_ref().map(|c| i18n::fmt_cut_badge(c.len()));
+        let clip = self.clipboard.as_ref()
+            .filter(|clip| clip.mode == ClipboardMode::Cut)
+            .map(|clip| i18n::fmt_cut_badge(clip.paths.len()));
         div()
             .flex_none()
             .h(px(24.0))
@@ -782,6 +786,26 @@ impl Folio {
             }))
             .child(div().text_color(rgb(t.text_muted)).child(summary))
             .into_any_element()
+    }
+
+    fn set_clipboard(&mut self, mode: ClipboardMode, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let change_count = copy_files_to_pasteboard(&paths);
+        let notice = i18n::fmt_clipboard_notice(mode == ClipboardMode::Cut, paths.len());
+        self.clipboard = Some(FileClipboard::new(mode, paths, change_count));
+        self.set_notice(notice, cx);
+        cx.notify();
+    }
+
+    fn clear_cut_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let cleared = FileClipboard::clear_cut(&mut self.clipboard);
+        if cleared {
+            cx.notify();
+        }
+        cleared
+    }
+
+    fn is_cut_path(&self, path: &Path) -> bool {
+        self.clipboard.as_ref().is_some_and(|clip| clip.is_cut_path(path))
     }
 
     /// Show a cloud status banner that clears itself after a few seconds.
@@ -1516,6 +1540,9 @@ impl Render for Folio {
         }
         if self.confirm_delete.is_some() {
             root = root.child(self.render_confirm_delete(cx));
+        }
+        if self.conflict_dialog.is_some() {
+            root = root.child(self.render_conflict_dialog(cx));
         }
         if self.info_panel.is_some() {
             root = root.child(self.render_info_panel(cx));

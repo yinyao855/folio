@@ -549,6 +549,7 @@ pub(crate) fn file_row(
     // True while this row is the open right-click menu's target — keep it looking
     // hovered even though the cursor is over the menu backdrop.
     ctx_active: bool,
+    is_cut: bool,
     widths: ColumnWidths,
     icon: AnyElement,
     // Drag-and-drop: `accept_drop` true => it's a drop target (a folder or the
@@ -628,6 +629,7 @@ pub(crate) fn file_row(
 
     div()
         .id(("row", key))
+        .when(is_cut, |d| d.opacity(0.45))
         .flex()
         .items_center()
         .px_3()
@@ -723,6 +725,7 @@ pub(crate) fn icon_cell(
     is_dir: bool,
     selected: bool,
     ctx_active: bool,
+    is_cut: bool,
     cell_w: f32,
     cx: &Context<Folio>,
 ) -> AnyElement {
@@ -734,6 +737,7 @@ pub(crate) fn icon_cell(
     let hover_t = target.clone();
     let mut cell = div()
         .id(SharedString::from(format!("cell:{}", target.to_string_lossy())))
+        .when(is_cut, |d| d.opacity(0.45))
         .flex_none()
         .w(px(cell_w))
         .flex()
@@ -821,6 +825,7 @@ pub(crate) fn column_row(
     is_dir: bool,
     selected: bool,
     ctx_active: bool,
+    is_cut: bool,
     cx: &Context<Folio>,
 ) -> AnyElement {
     let t = theme();
@@ -829,6 +834,7 @@ pub(crate) fn column_row(
     let ctx_t = target.clone();
     div()
         .id(SharedString::from(format!("colrow:{col_index}:{}", target.to_string_lossy())))
+        .when(is_cut, |d| d.opacity(0.45))
         .flex()
         .items_center()
         .gap_2()

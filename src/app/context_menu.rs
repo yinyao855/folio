@@ -12,12 +12,12 @@ use crate::fs_ops::{archive_suffix, is_image, is_pdf};
 use crate::keymap::{KeyAction, keymap, pretty_keystroke};
 use crate::macos::{
     apps_for_file, cloud_kind, cloud_provider_name, cloudctl_path, collect_cloud_files,
-    copy_files_to_pasteboard, discover_script_actions, installed_terminals, ns_view_ptr,
+    discover_script_actions, installed_terminals, ns_view_ptr,
     pasteboard_file_paths, quick_look_paths, removebg_path, script_action_applies, ScriptAction,
     show_share_picker,
 };
 use crate::model::{
-    CloudKind, ContextMenu, menu_layout, MENU_ROW_H, MenuNode, mi, mi_check, mi_danger, mi_dot,
+    ClipboardMode, CloudKind, ContextMenu, menu_layout, MENU_ROW_H, MenuNode, mi, mi_check, mi_danger, mi_dot,
     mi_hint, path_label, push_menu_sep, rename_hint, SortKey, step_menu_sel, ViewMode,
 };
 use crate::prefs::prefs;
@@ -423,7 +423,14 @@ impl Folio {
                 let label = if many { i18n::fmt_copy_items(n) } else { i18n::s().copy.to_string() };
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
-                    copy_files_to_pasteboard(&ts);
+                    this.set_clipboard(ClipboardMode::Copy, ts.clone(), cx);
+                }));
+            }
+            {
+                let ts = targets.clone();
+                nodes.push(mi_hint(i18n::s().cut, "⌘X", move |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.set_clipboard(ClipboardMode::Cut, ts.clone(), cx);
                 }));
             }
             {

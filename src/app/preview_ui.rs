@@ -611,6 +611,7 @@ impl Folio {
         let overlay = self.context_menu.is_some()
             || self.palette_open
             || self.confirm_delete.is_some()
+            || self.conflict_dialog.is_some()
             || self.info_panel.is_some()
             || self.batch_rename.is_some()
             || self.shortcut_help.is_some()

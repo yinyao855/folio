@@ -173,7 +173,21 @@ impl Folio {
         if self.tab(pane).find_query.is_some() {
             self.recompute_find(pane);
         }
-        if same_dir {
+        if let Some(paths) = self.tab_mut(pane).pending_select.take() {
+            let tab = self.tab_mut(pane);
+            let present: HashSet<&str> = tab.entries.iter().map(|entry| entry.name.as_str()).collect();
+            let paths: Vec<_> = paths.into_iter().filter(|path| {
+                path.parent() == Some(dir.as_path())
+                    && path.file_name().is_some_and(|name| present.contains(name.to_string_lossy().as_ref()))
+            }).collect();
+            let first = paths.first().cloned();
+            tab.selection = paths.into_iter().collect();
+            tab.anchor = first.clone();
+            if let Some(first) = first {
+                self.scroll_to_path(pane, &first, cx);
+                self.focus_entry(pane, first, cx);
+            }
+        } else if same_dir {
             self.reselect_after_reload(pane, &old, cx);
         }
         if let Some(p) = self.tab_mut(pane).pending_reveal.take() {
@@ -651,6 +665,7 @@ impl Folio {
             tab.selection.clear();
             tab.anchor = None;
             tab.pending_reveal = None;
+            tab.pending_select = None;
             tab.col_chain.clear();
             tab.col_active = 0;
         }

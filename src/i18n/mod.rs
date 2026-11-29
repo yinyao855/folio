@@ -502,6 +502,18 @@ pub(crate) struct Strings {
     pub(crate) showing_hidden: &'static str,
     pub(crate) hiding_hidden: &'static str,
     pub(crate) nothing_to_paste: &'static str,
+    pub(crate) cut: &'static str,
+    pub(crate) cut_cancelled: &'static str,
+    pub(crate) already_in_folder: &'static str,
+    pub(crate) conflict_title: &'static str,
+    pub(crate) conflict_source: &'static str,
+    pub(crate) conflict_existing: &'static str,
+    pub(crate) conflict_apply_all: &'static str,
+    pub(crate) conflict_replace: &'static str,
+    pub(crate) conflict_keep_both: &'static str,
+    pub(crate) conflict_skip: &'static str,
+    pub(crate) paste_skipped: &'static str,
+    pub(crate) replace_self: &'static str,
     pub(crate) palette_placeholder: &'static str,
     pub(crate) run: &'static str,
     pub(crate) actions: &'static str,
@@ -772,12 +784,13 @@ pub(crate) fn fmt_paste_label(n: usize, into_folder: bool) -> String {
 }
 
 pub(crate) fn fmt_clipboard_notice(cut: bool, n: usize) -> String {
+    if cut {
+        return fmt_cut_items(n);
+    }
     let items = fmt_items(n);
-    match (locale(), cut) {
-        (Locale::En, true) => format!("Cut {items} — paste to move"),
-        (Locale::En, false) => format!("Copied {items}"),
-        (Locale::ZhCn, true) => format!("已剪切 {items}，粘贴即可移动"),
-        (Locale::ZhCn, false) => format!("已拷贝 {items}"),
+    match locale() {
+        Locale::En => format!("Copied {items}"),
+        Locale::ZhCn => format!("已拷贝 {items}"),
     }
 }
 
@@ -828,6 +841,13 @@ macro_rules! messages {
 }
 
 messages! {
+    fmt_cut_items(n: usize) =>
+        format!("Cut {} — paste to move", fmt_items(n)), format!("已剪切 {}，粘贴即可移动", fmt_items(n));
+    fmt_conflict_message(name: &str) =>
+        format!("An item named “{name}” already exists in this folder."),
+        format!("此文件夹中已存在名为“{name}”的项目。");
+    fmt_conflict_progress(index: usize, total: usize) =>
+        format!("{index} / {total}"), format!("{index} / {total}");
     fmt_cut_badge(n: usize) =>
         format!("✂ {} to move", fmt_items(n)), format!("✂ 待移动 {}", fmt_items(n));
     fmt_batch_rename_title(n: usize) =>
@@ -963,6 +983,13 @@ messages! {
         format!("Download failed: {err}"), format!("下载失败：{err}");
     fmt_default_app_refused(status: i32) =>
         format!("macOS refused the change (error {status})"), format!("macOS 拒绝了更改（错误 {status}）");
+}
+
+messages! {
+    in loc;
+    fmt_replace_rollback_failed(backup: &str, err: &std::io::Error) =>
+        format!("Could not restore the existing item ({err}). It is saved at {backup}."),
+        format!("无法还原现有项目（{err}）。项目已保存在 {backup}。");
 }
 
 pub(crate) fn fmt_reverting(undo: bool, label: &str) -> String {

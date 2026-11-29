@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -100,8 +102,7 @@ fn validate_copy_destination(src: &Path, dir: &Path, locale: i18n::Locale) -> st
 
 // ----- file operations: background copy/move with progress + undo ---------
 //
-// The engine never overwrites and never shows a half-written item under its
-// final name:
+// The engine publishes complete items with exclusive renames:
 // - every placement goes through the kernel's own exclusive check
 //   (`renamex_np(RENAME_EXCL)`, `copyfile(COPYFILE_EXCL)`), so there is no
 //   window between "is the name free?" and "take it";
@@ -117,14 +118,21 @@ pub(crate) enum TransferKind {
     Move,
 }
 
-/// What to do when the destination name is taken. Nothing ever overwrites; a
-/// future "Replace" would stage the new item and `RENAME_SWAP` it in.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// What to do when the destination name is taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ConflictPolicy {
     /// Leave the existing item alone and report it.
     Skip,
     /// Take the next free Finder-style name ("name 2.ext").
     KeepBoth,
+    Replace,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TransferItem {
+    pub(crate) src: PathBuf,
+    pub(crate) dest: PathBuf,
+    pub(crate) policy: ConflictPolicy,
 }
 
 /// Live progress of one background copy/move, shared with its worker.
@@ -346,11 +354,13 @@ pub(crate) fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Put something at `dest` via `put` (which must fail with `AlreadyExists`
 /// rather than overwrite). KeepBoth retries at "name 2.ext", "name 3.ext"…
 /// Returns where it landed.
-fn place(
+pub(crate) fn place(
+    src: &Path,
     dest: &Path,
     policy: ConflictPolicy,
-    mut put: impl FnMut(&Path) -> std::io::Result<()>,
-) -> std::io::Result<PathBuf> {
+    locale: i18n::Locale,
+    mut put: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let mut k = 0;
     loop {
         let candidate = match (k, dest.file_name()) {
@@ -358,12 +368,52 @@ fn place(
             (k, Some(name)) => dest.with_file_name(keep_both_name(&name.to_string_lossy(), k)),
         };
         match put(&candidate) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && policy == ConflictPolicy::KeepBoth && k < 10_000 => {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && policy == ConflictPolicy::KeepBoth && k < 10_000 => {
                 k += 1
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && policy == ConflictPolicy::Replace => {
+                replace_existing(src, dest, locale, put)?;
+                return Ok(candidate);
             }
             r => return r.map(|()| candidate),
         }
     }
+}
+
+fn replace_existing(
+    src: &Path,
+    dest: &Path,
+    locale: i18n::Locale,
+    mut put: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let src_md = fs::symlink_metadata(src)?;
+    let dest_md = fs::symlink_metadata(dest)?;
+    let same_item = src_md.dev() == dest_md.dev() && src_md.ino() == dest_md.ino();
+    let src_parent = src.parent().ok_or(ErrorKind::InvalidInput)?;
+    if same_item || (dest_md.is_dir() && fs::canonicalize(src_parent)?.starts_with(fs::canonicalize(dest)?)) {
+        return Err(io::Error::new(ErrorKind::InvalidInput, i18n::strings_for(locale).replace_self));
+    }
+    let dir = dest.parent().ok_or(ErrorKind::InvalidInput)?;
+    let backup = loop {
+        let backup = dir.join(format!(".folio-replace-{}-{}", std::process::id(), next_serial()));
+        match rename_excl(dest, &backup) {
+            Ok(()) => break backup,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(err) = put(dest) {
+        // A racing writer can occupy `dest`. Keep the backup intact and report
+        // its location if restoring it would clobber that writer's item.
+        rename_excl(&backup, dest).map_err(|rollback| {
+            io::Error::other(i18n::fmt_replace_rollback_failed(locale, &backup.to_string_lossy(), &rollback))
+        })?;
+        return Err(err);
+    }
+    if trash_for_job(&backup).is_none() {
+        remove_staged(&backup);
+    }
+    Ok(())
 }
 
 /// The `k`-th Finder-style alternative to `name`: "a.txt" → "a 2.txt",
@@ -872,7 +922,7 @@ fn transfer_by_copy(
             return Err(Some(i18n::fmt_file_placement_error(locale, false, &path_label(src), &e)));
         }
     };
-    let dest = match place(dest, policy, |d| rename_excl(&staged, d)) {
+    let dest = match place(src, dest, policy, locale, |d| rename_excl(&staged, d)) {
         Ok(d) => d,
         Err(e) => {
             remove_staged(&staged);
@@ -928,74 +978,96 @@ fn transfer_by_copy(
     Ok((Placed { src: src.to_path_buf(), dest, stamp, undo_steps }, note))
 }
 
-/// Copy or move each (src, dest) pair. Moves try an exclusive rename first
-/// (instant on one volume) and fall back to copy + verified delete across
-/// volumes. Copies clone on APFS (whole folders in one call) and are staged
-/// under a hidden name until complete. Never overwrites: `policy` says what a
-/// taken name gets. A cancel stops mid-file; the partial item is removed.
+/// Run a batch that shares one conflict policy.
 pub(crate) fn run_transfer(
     pairs: &[(PathBuf, PathBuf)],
     kind: TransferKind,
     policy: ConflictPolicy,
     prog: &JobProgress,
 ) -> TransferOutcome {
+    let items: Vec<_> = pairs.iter().map(|(src, dest)| TransferItem {
+        src: src.clone(), dest: dest.clone(), policy,
+    }).collect();
+    run_transfer_plan(&items, kind, prog)
+}
+
+/// Process items in plan order, including when a move falls back to copying.
+pub(crate) fn run_transfer_plan(items: &[TransferItem], kind: TransferKind, prog: &JobProgress) -> TransferOutcome {
     let mut placed = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    let mut to_copy = Vec::new();
-    for (src, dest) in pairs {
-        if let Err(e) = dest.parent().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
-            .and_then(|dir| validate_copy_destination(src, dir, prog.locale))
-        {
-            notes.push(place_error(prog.locale, kind, src, dest, &e));
-            continue;
-        }
-        if kind == TransferKind::Move && !hook_force_exdev() {
-            match place(dest, policy, |d| rename_excl(src, d)) {
-                Ok(d) => {
-                    placed.push(Placed { src: src.clone(), dest: d, stamp: None, undo_steps: None });
-                    continue;
-                }
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-                Err(e) => {
-                    notes.push(place_error(prog.locale, kind, src, dest, &e));
-                    continue;
-                }
+    let force_exdev = hook_force_exdev();
+    let cx = CopyCtx { prog, clone: !hook_no_clone(), durable: kind == TransferKind::Move };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut sizing = false;
+        let mut swept = HashSet::new();
+        for (i, TransferItem { src, dest, policy }) in items.iter().enumerate() {
+            if prog.cancel.load(Ordering::Relaxed) {
+                break;
             }
-        }
-        to_copy.push((src, dest));
-    }
-    if !to_copy.is_empty() {
-        let cx = CopyCtx { prog, clone: !hook_no_clone(), durable: kind == TransferKind::Move };
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for (src, _) in &to_copy {
-                    add_sizes(src, prog, &stop);
+            if let Err(e) = dest.parent().ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))
+                .and_then(|dir| validate_copy_destination(src, dir, prog.locale))
+            {
+                notes.push(place_error(prog.locale, kind, src, dest, &e));
+                continue;
+            }
+            let result = if kind == TransferKind::Move && !force_exdev {
+                match place(src, dest, *policy, prog.locale, |d| rename_excl(src, d)) {
+                    Ok(d) => Some(Ok((Placed { src: src.clone(), dest: d, stamp: None, undo_steps: None }, None))),
+                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => None,
+                    Err(e) => Some(Err(Some(place_error(prog.locale, kind, src, dest, &e)))),
                 }
+            } else {
+                None
+            };
+            let result = result.unwrap_or_else(|| {
+                if !sizing {
+                    sizing = true;
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        add_sizes(src, prog, stop);
+                        for item in &items[i + 1..] {
+                            if stop.load(Ordering::Relaxed) || prog.cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if kind == TransferKind::Copy || force_exdev || crosses_devices(item) {
+                                add_sizes(&item.src, prog, stop);
+                            }
+                        }
+                    });
+                }
+                transfer_by_copy(src, dest, kind, *policy, &cx, &mut swept)
             });
-            let mut swept = HashSet::new();
-            for (src, dest) in &to_copy {
-                if prog.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                match transfer_by_copy(src, dest, kind, policy, &cx, &mut swept) {
-                    Ok((p, note)) => {
-                        placed.push(p);
-                        notes.extend(note);
+            match result {
+                Ok((p, note)) => {
+                    // A later replacement may have displaced an earlier item
+                    // in this batch. Only the current occupant can be undone here.
+                    if *policy == ConflictPolicy::Replace {
+                        placed.retain(|prior: &Placed| prior.dest != p.dest);
                     }
-                    Err(Some(e)) => notes.push(e),
-                    Err(None) => break,
+                    placed.push(p);
+                    notes.extend(note);
                 }
+                Err(Some(e)) => notes.push(e),
+                Err(None) => break,
             }
-            stop.store(true, Ordering::Relaxed);
-        });
-    }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
     let err = match notes.len() {
         0 => None,
         1 => notes.pop(),
         n => Some(i18n::fmt_additional_errors(prog.locale, &notes[0], n - 1)),
     };
     TransferOutcome { placed, err }
+}
+
+/// Estimate which later moves need copying for the progress counter. The
+/// exclusive rename still decides whether to use the copy path.
+fn crosses_devices(item: &TransferItem) -> bool {
+    let src = fs::symlink_metadata(&item.src);
+    let dest_dir = item.dest.parent().and_then(|dir| fs::metadata(dir).ok());
+    matches!((src, dest_dir), (Ok(src), Some(dir)) if src.dev() != dir.dev())
 }
 
 // --- undo helpers ---
@@ -1053,13 +1125,13 @@ pub(crate) fn trash_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-fn trash_for_undo(path: &Path) -> Option<PathBuf> {
+fn trash_for_job(path: &Path) -> Option<PathBuf> {
     let dir = TEST_TRASH.with(|t| t.borrow().clone())?;
     let to = dir.join(format!("{}-{}", next_serial(), path.file_name()?.to_string_lossy()));
     rename_excl(path, &to).ok().map(|()| to)
 }
 #[cfg(not(test))]
-fn trash_for_undo(path: &Path) -> Option<PathBuf> {
+fn trash_for_job(path: &Path) -> Option<PathBuf> {
     trash_path(path)
 }
 
@@ -1075,7 +1147,7 @@ pub(crate) fn trash_unchanged(items: Vec<(PathBuf, Option<TreeStamp>)>) -> (Vec<
             changed.push(p);
             continue;
         }
-        if let Some(t) = trash_for_undo(&p).filter(|t| !t.as_os_str().is_empty()) {
+        if let Some(t) = trash_for_job(&p).filter(|t| !t.as_os_str().is_empty()) {
             trashed.push((p, t));
         }
     }

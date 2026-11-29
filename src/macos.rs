@@ -65,7 +65,7 @@ pub(crate) fn quick_look_paths(paths: &[PathBuf]) {
 /// Put files on the general pasteboard as file URLs — Finder, Terminal, and
 /// every other app understand a paste after this (same writer the drag-out
 /// code uses).
-pub(crate) fn copy_files_to_pasteboard(paths: &[PathBuf]) {
+pub(crate) fn copy_files_to_pasteboard(paths: &[PathBuf]) -> isize {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
     use objc2_foundation::NSArray;
@@ -78,6 +78,11 @@ pub(crate) fn copy_files_to_pasteboard(paths: &[PathBuf]) {
     let writers: Vec<&ProtocolObject<dyn NSPasteboardWriting>> =
         urls.iter().map(|u| ProtocolObject::from_ref(&**u)).collect();
     let _ = pb.writeObjects(&NSArray::from_slice(&writers));
+    pb.changeCount()
+}
+
+pub(crate) fn pasteboard_change_count() -> isize {
+    objc2_app_kit::NSPasteboard::generalPasteboard().changeCount()
 }
 
 /// Read file URLs off the general pasteboard (whatever Copy above — or
@@ -94,7 +99,7 @@ pub(crate) fn pasteboard_file_paths() -> Vec<PathBuf> {
             continue;
         };
         if let Some(p) = file_url_to_path(&s.to_string()) {
-            if p.exists() {
+            if p.symlink_metadata().is_ok() {
                 out.push(p);
             }
         }

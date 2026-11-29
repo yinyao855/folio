@@ -15,12 +15,9 @@ use crate::keymap::{
     canon_keystroke, char_byte, KeyAction, keymap, next_word_boundary, prev_word_boundary,
     utf16_at,
 };
-use crate::macos::{
-    cloud_kind, cloudctl_path, copy_files_to_pasteboard, icon_element, ns_view_ptr,
-    pasteboard_file_paths, show_share_picker,
-};
+use crate::macos::{cloud_kind, cloudctl_path, icon_element, ns_view_ptr, show_share_picker};
 use crate::model::{
-    Action, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
+    Action, ClipboardMode, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
     SortKey, Tab, TextField, ViewMode,
 };
 use crate::prefs::{apply_prefs, palette_alpha, prefs};
@@ -458,7 +455,7 @@ impl Folio {
         if self.group_dialog.is_some() {
             return Some(TextField::Group);
         }
-        if self.confirm_delete.is_some() {
+        if self.confirm_delete.is_some() || self.conflict_dialog.is_some() {
             return None;
         }
         if self.shortcut_help.is_some() {
@@ -737,38 +734,13 @@ impl Folio {
             KeyAction::CopyFiles | KeyAction::CutFiles => {
                 let targets = self.action_targets(pane);
                 if !targets.is_empty() && self.tab(pane).remote.is_none() {
-                    copy_files_to_pasteboard(&targets);
-                    let cut = action == KeyAction::CutFiles;
-                    let n = targets.len();
-                    self.clipboard_cut = cut.then_some(targets);
-                    self.set_notice(i18n::fmt_clipboard_notice(cut, n), cx);
+                    let mode = if action == KeyAction::CutFiles { ClipboardMode::Cut } else { ClipboardMode::Copy };
+                    self.set_clipboard(mode, targets, cx);
                 }
             }
             KeyAction::PasteFiles | KeyAction::PasteMove => {
-                if self.tab(pane).remote.is_some() {
-                    return;
-                }
-                let srcs = pasteboard_file_paths();
-                if srcs.is_empty() {
-                    self.set_notice(i18n::s().nothing_to_paste.into(), cx);
-                    return;
-                }
                 let dest = self.paste_destination(pane);
-                // A paste after ⌘X (same items still on the pasteboard), or
-                // ⌥⌘V, moves; otherwise it copies.
-                let was_cut = self.clipboard_cut.as_ref().is_some_and(|c| {
-                    let mut a = c.clone();
-                    let mut b = srcs.clone();
-                    a.sort();
-                    b.sort();
-                    a == b
-                });
-                if action == KeyAction::PasteMove || was_cut {
-                    self.clipboard_cut = None;
-                    self.move_items(dest, srcs, cx);
-                } else {
-                    self.copy_items(dest, srcs, cx);
-                }
+                self.paste_into_pane(pane, dest, action == KeyAction::PasteMove, cx);
             }
             KeyAction::GoParent => {
                 if let Some(parent) = self.tab(pane).current_dir.parent().map(Path::to_path_buf) {
@@ -844,6 +816,13 @@ impl Folio {
         let ks = &ev.keystroke;
         let cmd = ks.modifiers.platform;
         let key = ks.key.as_str();
+
+        if self.conflict_dialog.is_some() {
+            if key == "escape" {
+                self.cancel_conflict_dialog(cx);
+            }
+            return;
+        }
 
         // A Settings tab has no files to act on: only tab / window shortcuts
         // apply there (Settings' own fields stop the keys they consume).
@@ -956,6 +935,19 @@ impl Folio {
         if self.context_menu.is_some() {
             self.menu_key(key, window, cx);
             return;
+        }
+
+        if key == "escape" && !self.palette_open {
+            if self.sort_menu.is_some() || self.sidebar_menu.is_some() {
+                self.sort_menu = None;
+                self.sidebar_menu = None;
+                cx.notify();
+                return;
+            }
+            if self.clear_cut_clipboard(cx) {
+                self.set_notice(i18n::s().cut_cancelled.into(), cx);
+                return;
+            }
         }
 
         // Dispatch a configured keybinding. When the palette is open only its

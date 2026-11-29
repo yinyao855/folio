@@ -12,6 +12,7 @@ use crate::i18n;
 use crate::app::Folio;
 use crate::config::home_dir;
 use crate::fs_listing::{DirSig, sort_entries};
+use crate::fs_ops::{TransferItem, TransferKind};
 use crate::prefs::prefs;
 use crate::preview::FileInfo;
 use crate::sftp::SftpServer;
@@ -725,6 +726,8 @@ pub(crate) struct Tab {
     /// An item to scroll into view once the listing that contains it arrives
     /// (revealing a just-created file before its folder has re-listed).
     pub(crate) pending_reveal: Option<PathBuf>,
+    /// Successful paste destinations to select when the folder reloads.
+    pub(crate) pending_select: Option<Vec<PathBuf>>,
     /// Last time this tab's list scrolled; drives the scrollbar's fade-out.
     pub(crate) last_scroll: Instant,
     /// Bumped per scroll so the fade-out animation restarts from opaque.
@@ -778,6 +781,7 @@ impl Tab {
             loading: false,
             reload_queued: false,
             pending_reveal: None,
+            pending_select: None,
             last_scroll: Instant::now(),
             scroll_epoch: 0,
             dir_sig: None,
@@ -785,6 +789,65 @@ impl Tab {
             remote: None,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClipboardMode {
+    Copy,
+    Cut,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FileClipboard {
+    pub(crate) mode: ClipboardMode,
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) path_set: HashSet<PathBuf>,
+    pub(crate) change_count: isize,
+}
+
+impl FileClipboard {
+    pub(crate) fn new(mode: ClipboardMode, paths: Vec<PathBuf>, change_count: isize) -> Self {
+        let path_set = paths.iter().cloned().collect();
+        Self { mode, paths, path_set, change_count }
+    }
+
+    pub(crate) fn is_cut_path(&self, path: &Path) -> bool {
+        self.mode == ClipboardMode::Cut && self.path_set.contains(path)
+    }
+
+    pub(crate) fn is_current_cut(&self, change_count: isize) -> bool {
+        self.mode == ClipboardMode::Cut && self.change_count == change_count
+    }
+
+    pub(crate) fn clear_cut(clipboard: &mut Option<Self>) -> bool {
+        if clipboard.as_ref().is_some_and(|clip| clip.mode == ClipboardMode::Cut) {
+            *clipboard = None;
+            return true;
+        }
+        false
+    }
+}
+
+pub(crate) struct ConflictEntry {
+    pub(crate) src: PathBuf,
+    pub(crate) dest: PathBuf,
+    pub(crate) src_is_dir: bool,
+    pub(crate) src_size: Option<u64>,
+    pub(crate) src_modified: Option<SystemTime>,
+    pub(crate) dest_is_dir: bool,
+    pub(crate) dest_size: Option<u64>,
+    pub(crate) dest_modified: Option<SystemTime>,
+}
+
+pub(crate) struct ConflictDialog {
+    pub(crate) pane: usize,
+    pub(crate) dest_dir: PathBuf,
+    pub(crate) kind: TransferKind,
+    pub(crate) clear_cut_on_start: bool,
+    pub(crate) ready: Vec<TransferItem>,
+    pub(crate) conflicts: Vec<ConflictEntry>,
+    pub(crate) index: usize,
+    pub(crate) apply_all: bool,
 }
 
 /// A pane: a column in the canvas holding a stack of tabs.
