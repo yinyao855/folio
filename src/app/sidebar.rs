@@ -1390,7 +1390,7 @@ impl Folio {
             return;
         }
         // The waterfall is local-only; remote tabs have no cheap subdir listing.
-        if self.active_tab().remote.is_some() {
+        if self.active_tab().remote.is_some() || self.active_tab().is_finder_recents() {
             return;
         }
         let root = self.active_tab().current_dir.clone();
@@ -1896,7 +1896,7 @@ impl Folio {
         }
 
         // --- Waterfall: an inline, expandable folder tree of the active dir ---
-        if prefs().waterfall && !collapsed && self.active_tab().remote.is_none() {
+        if prefs().waterfall && !collapsed && self.active_tab().remote.is_none() && !self.active_tab().is_finder_recents() {
             self.render_waterfall(&mut items, &mut key, current, cx);
         }
 

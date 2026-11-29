@@ -196,7 +196,14 @@ pub(crate) fn validate_listing_caches(dir: &Path, entries: &[Entry]) {
             entries.iter().find_map(|e| e.target.as_deref())?.parent()?.parent()
         }
     });
+    let by_path = std::cell::LazyCell::new(|| {
+        entries.iter().map(|entry| (entry.path(dir), entry)).collect::<HashMap<_, _>>()
+    });
+    let recents = crate::macos::is_finder_recents(dir);
     let in_listing = |p: &Path| {
+        if recents {
+            return by_path.contains_key(p);
+        }
         p.parent() == Some(dir) || crate::macos::icloud_container_for_docs(p)
             .is_some_and(|container| container.parent() == *mobile_docs)
     };
@@ -211,7 +218,6 @@ pub(crate) fn validate_listing_caches(dir: &Path, entries: &[Entry]) {
     if cached_sizes.is_empty() && cached_info.is_empty() {
         return;
     }
-    let by_path: HashMap<_, _> = entries.iter().map(|entry| (entry.path(dir), entry)).collect();
     let mut sizes = folder_sizes();
     for (p, mtime) in cached_sizes {
         if by_path.get(&p).map(|e| e.modified) != Some(mtime) {
@@ -394,7 +400,33 @@ pub(crate) fn merge_icloud_app_containers(dir: &Path, entries: &mut Vec<Entry>, 
     }
 }
 
+pub(crate) fn is_macos_package(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "app", "pages", "numbers", "key", "rtfd", "bundle", "framework", "xcodeproj", "xcworkspace", "playground",
+    ];
+    path.extension().is_some_and(|ext| EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
+pub(crate) fn recents_entries(items: &[(PathBuf, Option<SystemTime>)], with_metadata: bool) -> Vec<Entry> {
+    items.iter().filter_map(|(path, last_used)| {
+        let md = fs::metadata(path).ok()?;
+        let is_dir = md.is_dir() && !is_macos_package(path);
+        Some(Entry {
+            name: path.file_name()?.to_string_lossy().into_owned(),
+            is_dir,
+            size: if with_metadata && !is_dir { md.len() } else { 0 },
+            modified: if with_metadata { md.modified().ok().or(*last_used) } else { *last_used },
+            created: if with_metadata { md.created().ok() } else { None },
+            loaded: with_metadata,
+            target: Some(path.clone()),
+        })
+    }).collect()
+}
+
 pub(crate) fn read_entries_result(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    if crate::macos::is_finder_recents(dir) {
+        return Ok(recents_entries(&crate::macos::query_finder_recents(dir)?, true));
+    }
     let names = directory_items(dir, |child| child.file_name(), |name| name)?;
     let mut entries: Vec<Entry> = names
         .par_iter()
@@ -426,6 +458,9 @@ pub(crate) fn read_entries_fast(dir: &Path) -> Vec<Entry> {
 }
 
 pub(crate) fn read_entries_fast_result(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    if crate::macos::is_finder_recents(dir) {
+        return Ok(recents_entries(&crate::macos::query_finder_recents(dir)?, false));
+    }
     let mut entries = directory_items(dir, |child| {
         let is_dir = child.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && child.path().is_dir()));
         Entry::unloaded(child.file_name().to_string_lossy().into_owned(), is_dir)

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -361,25 +361,26 @@ pub(crate) fn run_with_deadline(mut cmd: Command, limit: Duration) -> Result<(),
         }
         s
     });
+    let status = wait_for_child(&mut child, limit).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut { "timed out talking to the cloud provider".into() } else { e.to_string() }
+    })?;
+    let err = reader.join().unwrap_or_default();
+    if status.success() { Ok(()) } else { Err(err.trim().lines().last().unwrap_or("failed").to_string()) }
+}
+
+fn wait_for_child(child: &mut std::process::Child, limit: Duration) -> io::Result<std::process::ExitStatus> {
     let start = Instant::now();
-    let status = loop {
+    let error = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if start.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if start.elapsed() >= limit => break io::ErrorKind::TimedOut.into(),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => break e,
         }
     };
-    let err = reader.join().unwrap_or_default();
-    match status {
-        None => Err("timed out talking to the cloud provider".into()),
-        Some(st) if st.success() => Ok(()),
-        Some(_) => Err(err.trim().lines().last().unwrap_or("failed").to_string()),
-    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(error)
 }
 
 /// Path to the bundled `cloudctl` Swift helper (download/evict cloud files).
@@ -918,6 +919,7 @@ pub(crate) const SIDEBAR_FAVORITES: &[&str] = &[
 pub(crate) fn fav_path(slug: &str) -> PathBuf {
     let home = home_dir();
     match slug {
+        "recents" => PathBuf::from(FINDER_RECENTS_PATH),
         "applications" => PathBuf::from("/Applications"),
         "computer" => PathBuf::from("/"),
         "home" => home,
@@ -948,7 +950,7 @@ fn fav_custom_key(path: &Path) -> String {
 }
 
 fn sidebar_favorite(path: PathBuf) -> SidebarFavorite {
-    let slug = SIDEBAR_FAVORITES.iter().copied().chain(["home"]).find(|s| fav_path(s) == path);
+    let slug = SIDEBAR_FAVORITES.iter().copied().chain(["home", "recents"]).find(|s| fav_path(s) == path);
     SidebarFavorite {
         slug,
         icon_key: slug.map(fav_key).unwrap_or_else(|| fav_custom_key(&path)),
@@ -957,18 +959,149 @@ fn sidebar_favorite(path: PathBuf) -> SidebarFavorite {
     }
 }
 
+pub(crate) const FINDER_RECENTS_PATH: &str =
+    "/System/Library/CoreServices/Finder.app/Contents/Resources/MyLibraries/myDocuments.cannedSearch";
+
+pub(crate) fn is_finder_recents(path: &Path) -> bool {
+    path == Path::new(FINDER_RECENTS_PATH)
+}
+
 pub(crate) fn is_finder_virtual_favorite(path: &Path) -> bool {
+    if is_finder_recents(path) { return false; }
     path.starts_with("/System/Library/CoreServices/Finder.app")
         || path.extension().is_some_and(|ext| {
             ext.eq_ignore_ascii_case("cannedsearch") || ext.eq_ignore_ascii_case("savedsearch")
         })
 }
 
+fn plist_document(data: &[u8]) -> Option<objc2::rc::Retained<objc2_foundation::NSXMLDocument>> {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSPropertyListFormat, NSPropertyListSerialization};
+
+    let bytes = NSData::with_bytes(data);
+    // Match the Foundation selector's declared object, options, and out types.
+    let plist: Result<Retained<objc2::runtime::AnyObject>, Retained<objc2_foundation::NSError>> = unsafe {
+        objc2::msg_send![objc2::class!(NSPropertyListSerialization), propertyListWithData: &*bytes,
+            options: objc2_foundation::NSPropertyListMutabilityOptions::Immutable,
+            format: std::ptr::null_mut::<NSPropertyListFormat>(), error: _]
+    };
+    let plist = plist.ok()?;
+    let xml = unsafe {
+        NSPropertyListSerialization::dataWithPropertyList_format_options_error(&plist, NSPropertyListFormat::XMLFormat_v1_0, 0)
+    }.ok()?;
+    crate::xml::document(&xml)
+}
+
+pub(crate) fn parse_saved_search_query(data: &[u8]) -> Option<String> {
+    use crate::xml::{nodes, value};
+
+    let doc = plist_document(data)?;
+    let raw = "key[.='RawQuery']/following-sibling::*[1][self::string]";
+    ["/plist/dict", "/plist/dict/key[.='RawQueryDict']/following-sibling::*[1][self::dict]"]
+        .iter()
+        .find_map(|parent| nodes(&doc, &format!("{parent}/{raw}")).first()
+            .map(|node| value(node)).filter(|query| !query.trim().is_empty()))
+}
+
+pub(crate) fn finder_recents_query(bundle: &Path) -> String {
+    const DEFAULT: &str = r#"(kMDItemLastUsedDate = "*") && ((kMDItemContentTypeTree = public.content) || (kMDItemContentTypeTree = "com.microsoft.*"cdw) || (kMDItemContentTypeTree = public.archive))"#;
+    fs::read(bundle.join("Resources/search.savedSearch")).ok()
+        .and_then(|data| parse_saved_search_query(&data))
+        .unwrap_or_else(|| DEFAULT.to_owned())
+}
+
+type RecentItems = Vec<(PathBuf, Option<SystemTime>)>;
+
+pub(crate) fn parse_mdfind_last_used(output: &[u8], home: &Path, show_hidden: bool, limit: usize) -> RecentItems {
+    let mut latest = HashMap::new();
+    for record in output.split(|&b| b == 0) {
+        let Ok(record) = std::str::from_utf8(record) else { continue };
+        let Some((name, attr)) = record.rsplit_once("kMDItemLastUsedDate") else { continue };
+        let Some(ts) = attr.trim_start().strip_prefix('=') else { continue };
+        let Ok(date) = chrono::DateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S %z") else { continue };
+        let path = Path::new(name.trim_end());
+        let Ok(relative) = path.strip_prefix(home) else { continue };
+        if relative.as_os_str().is_empty() || relative.components().any(|c| {
+            let part = c.as_os_str();
+            part == ".." || part == ".Trash" || (!show_hidden && part.as_encoded_bytes().starts_with(b"."))
+        }) {
+            continue;
+        }
+        if relative.starts_with("Library") && !relative.starts_with("Library/Mobile Documents")
+            && !relative.starts_with("Library/CloudStorage") {
+            continue;
+        }
+        let last_used = SystemTime::from(date);
+        let time = latest.entry(path).or_insert(last_used);
+        *time = (*time).max(last_used);
+    }
+    let mut items: Vec<_> = latest.into_iter().collect();
+    items.sort_unstable_by(|(a, ta), (b, tb)| tb.cmp(ta).then_with(|| a.cmp(b)));
+    items.into_iter().take(limit).map(|(p, t)| (p.to_owned(), Some(t))).collect()
+}
+
+struct CachedRecents {
+    generation: u64,
+    bundle: PathBuf,
+    show_hidden: bool,
+    finished: Instant,
+    items: io::Result<RecentItems>,
+}
+
+static RECENTS_CACHE: Mutex<Option<CachedRecents>> = Mutex::new(None);
+// Invalidate from the UI without waiting for a background mdfind.
+static RECENTS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn invalidate_finder_recents_cache() {
+    RECENTS_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn query_finder_recents(bundle: &Path) -> io::Result<RecentItems> {
+    if cfg!(test) {
+        return Ok(Vec::new());
+    }
+    let show_hidden = crate::fs_listing::SHOW_HIDDEN.load(Ordering::Relaxed);
+    let mut cache = RECENTS_CACHE.lock().unwrap();
+    let generation = RECENTS_GENERATION.load(Ordering::Relaxed);
+    let cached = match cache.as_ref() {
+        Some(hit) if hit.bundle == bundle && hit.show_hidden == show_hidden && hit.generation == generation
+            && hit.finished.elapsed() < Duration::from_secs(2) => hit,
+        _ => {
+            let items = spotlight_recents(bundle, show_hidden);
+            cache.insert(CachedRecents {
+                generation, bundle: bundle.to_owned(), show_hidden, finished: Instant::now(), items,
+            })
+        }
+    };
+    cached.items.as_ref().cloned().map_err(|e| io::Error::new(e.kind(), e.to_string()))
+}
+
+fn spotlight_recents(bundle: &Path, show_hidden: bool) -> io::Result<RecentItems> {
+    use std::io::Read;
+
+    let home = home_dir();
+    let mut child = Command::new("/usr/bin/mdfind").args(["-0", "-onlyin"]).arg(&home)
+        .args(["-attr", "kMDItemLastUsedDate"]).arg(finder_recents_query(bundle))
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut stdout = child.stdout.take().expect("mdfind stdout is piped");
+    // Drain concurrently so a full pipe cannot stall mdfind before it exits.
+    let reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        stdout.read_to_end(&mut data)?;
+        Ok::<_, io::Error>(data)
+    });
+    let status = wait_for_child(&mut child, Duration::from_secs(10))?;
+    if !status.success() {
+        return Err(io::Error::other(format!("mdfind exited with {status}")));
+    }
+    let data = reader.join().map_err(|_| io::Error::other("mdfind reader panicked"))??;
+    Ok(parse_mdfind_last_used(&data, &home, show_hidden, 300))
+}
+
 pub(crate) fn parse_sfl_favorites_bytes(data: &[u8]) -> Option<Vec<SidebarFavorite>> {
     use objc2::rc::Retained;
-    use objc2_foundation::{NSDataBase64DecodingOptions, NSPropertyListFormat, NSPropertyListSerialization,
-                           NSURLBookmarkResolutionOptions, NSXMLNode};
-    use crate::xml::{document, nodes, value};
+    use objc2_foundation::{NSDataBase64DecodingOptions, NSURLBookmarkResolutionOptions, NSXMLNode};
+    use crate::xml::{nodes, value};
 
     type Node = Retained<NSXMLNode>;
     fn field(node: &NSXMLNode, key: &str) -> Option<Node> {
@@ -997,18 +1130,7 @@ pub(crate) fn parse_sfl_favorites_bytes(data: &[u8]) -> Option<Vec<SidebarFavori
         })
     }
 
-    let bytes = NSData::with_bytes(data);
-    // Match the Foundation selector's declared object, options, and out types.
-    let plist: Result<Retained<objc2::runtime::AnyObject>, Retained<objc2_foundation::NSError>> = unsafe {
-        objc2::msg_send![objc2::class!(NSPropertyListSerialization), propertyListWithData: &*bytes,
-            options: objc2_foundation::NSPropertyListMutabilityOptions::Immutable,
-            format: std::ptr::null_mut::<NSPropertyListFormat>(), error: _]
-    };
-    let plist = plist.ok()?;
-    let xml = unsafe {
-        NSPropertyListSerialization::dataWithPropertyList_format_options_error(&plist, NSPropertyListFormat::XMLFormat_v1_0, 0)
-    }.ok()?;
-    let doc = document(&xml)?;
+    let doc = plist_document(data)?;
     let archive = nodes(&doc, "/plist/dict").pop()?;
     let objects = nodes(&*field(&archive, "$objects")?, "*");
     let top = field(&archive, "$top")?;
@@ -1149,7 +1271,7 @@ pub(crate) fn finder_favorites_needs_permission() -> bool {
 /// at startup and on icon-pack changes. A pack override (`<slug>.png`) wins;
 /// otherwise we use the real macOS special-folder icon for that path.
 pub(crate) fn ensure_sidebar_icons() {
-    for slug in SIDEBAR_FAVORITES.iter().copied().chain(["home", "computer"]) {
+    for slug in SIDEBAR_FAVORITES.iter().copied().chain(["home", "computer", "recents"]) {
         let key = fav_key(slug);
         if ICON_CACHE.with(|c| c.borrow().contains_key(&key)) {
             continue;

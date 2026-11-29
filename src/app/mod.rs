@@ -433,7 +433,7 @@ impl Folio {
                     .background_spawn(async move {
                         // Folders FSEvents covers report `None` (no change).
                         let cov = covered.as_ref().map(|c| c.lock().unwrap().clone()).unwrap_or_default();
-                        let sig = |d: &PathBuf| if cov.contains(d) { None } else { dir_sig(d) };
+                        let sig = |d: &PathBuf| if crate::macos::is_finder_recents(d) || cov.contains(d) { None } else { dir_sig(d) };
                         sampled
                             .iter()
                             .map(|d| d.as_ref().map(|(root, chain)| (sig(root), chain.iter().map(sig).collect::<Vec<_>>())))
@@ -1070,7 +1070,7 @@ impl Folio {
     /// Fetch the wrapper's app-badged icon, but cache it under its browsable Documents path.
     pub(crate) fn prewarm_container_icons(entries: &[crate::model::Entry], cx: &Context<Self>) {
         use crate::macos::{has_dir_icon_cached, icloud_container_for_docs, store_dir_icon};
-        for target in entries.iter().filter_map(|e| e.target.as_ref()) {
+        for target in entries.iter().filter(|e| e.is_dir).filter_map(|e| e.target.as_ref()) {
             if has_dir_icon_cached(target) {
                 continue;
             }

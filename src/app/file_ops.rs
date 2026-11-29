@@ -27,7 +27,7 @@ use crate::keymap::{char_byte, next_word_boundary, prev_word_boundary};
 use crate::macos::{
     cached_dataless, cloud_busy_count, cloud_fingerprint, cloud_kind, cloud_provider_name,
     CLOUDCTL_DEADLINE, cloudctl_path, collect_cloud_files, fingerprint_diff, icon_element_sized,
-    pasteboard_change_count, pasteboard_file_paths, removebg_path, run_with_deadline,
+    is_finder_recents, pasteboard_change_count, pasteboard_file_paths, removebg_path, run_with_deadline,
 };
 use crate::model::{
     BatchMode, BatchRename, CloudSync, ConfirmDropMove, ConflictDialog, ConflictEntry,
@@ -121,6 +121,7 @@ impl Folio {
             self.new_remote_item(pane, true, cx);
             return;
         }
+        if self.tab(pane).is_finder_recents() { return; }
         let path = unique_child(&self.tab(pane).current_dir, i18n::s().untitled_folder);
         if fs::create_dir(&path).is_ok() {
             self.push_undo(UndoOp::Created(vec![path.clone()]));
@@ -172,6 +173,7 @@ impl Folio {
         create: impl FnOnce(&Path) -> io::Result<PathBuf> + Send + 'static,
     ) {
         let tab = self.tab(pane);
+        if tab.is_finder_recents() { return; }
         let dir = tab.current_dir.clone();
         let scroll = tab.scroll_handle.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -225,6 +227,7 @@ impl Folio {
             self.set_notice(i18n::s().new_custom_file_local_only.into(), cx);
             return;
         }
+        if self.tab(pane).is_finder_recents() { return; }
         self.active_pane = pane;
         self.rename = None;
         self.new_file_dialog = Some((pane, String::new()));
@@ -459,6 +462,7 @@ impl Folio {
     /// already there, a folder into itself/its own descendant, and anything
     /// whose name is taken in the destination (never clobbers).
     pub(super) fn move_items(&mut self, dest_dir: PathBuf, srcs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if is_finder_recents(&dest_dir) { return; }
         let pairs: Vec<(PathBuf, PathBuf)> = filter_drop_move_sources(&dest_dir, srcs)
             .into_iter()
             .filter_map(|src| {
@@ -478,6 +482,7 @@ impl Folio {
     /// atomically at publish time, so same-named sources in one batch and
     /// racing writers can't collide).
     pub(super) fn copy_items(&mut self, dest_dir: PathBuf, srcs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if is_finder_recents(&dest_dir) { return; }
         let pairs: Vec<(PathBuf, PathBuf)> = srcs
             .into_iter()
             .filter(|src| !dest_dir.starts_with(src))
@@ -1251,7 +1256,7 @@ impl Folio {
             if !locals.is_empty() {
                 self.upload_to_remote(pane, dest_dir, locals, cx);
             }
-        } else {
+        } else if !is_finder_recents(&dest_dir) {
             let srcs = filter_drop_move_sources(&dest_dir, srcs);
             if !srcs.is_empty() {
                 self.confirm_drop_move = Some(ConfirmDropMove { pane, dest_dir, srcs });
@@ -1622,7 +1627,7 @@ impl Folio {
         }
         let other = 1 - pane.min(1);
         let tab = self.tab(other);
-        (tab.remote.is_none() && !tab.settings).then(|| tab.current_dir.clone())
+        (tab.remote.is_none() && !tab.settings && !tab.is_finder_recents()).then(|| tab.current_dir.clone())
     }
 
     /// Create a symbolic link to each of `targets`: in the other pane's folder
@@ -1728,7 +1733,13 @@ impl Folio {
         targets: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let dir = self.tab(pane).current_dir.clone();
+        let tab = self.tab(pane);
+        let dir = if tab.is_finder_recents() {
+            let Some(parent) = targets.first().and_then(|p| p.parent()) else { return };
+            parent.to_owned()
+        } else {
+            tab.current_dir.clone()
+        };
         let paths_env = targets
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -2126,7 +2137,7 @@ impl Folio {
     }
 
     pub(super) fn paste_into_pane(&mut self, pane: usize, dest_dir: PathBuf, force_move: bool, cx: &mut Context<Self>) {
-        if self.tab(pane).remote.is_some() || !dest_dir.is_dir() {
+        if self.tab(pane).remote.is_some() || is_finder_recents(&dest_dir) || !dest_dir.is_dir() {
             return;
         }
         let pb_paths = pasteboard_file_paths();
@@ -2150,6 +2161,7 @@ impl Folio {
 
     fn plan_transfer(&mut self, pane: usize, dest_dir: PathBuf, srcs: Vec<PathBuf>, kind: TransferKind,
                      clear_cut_on_start: bool, cx: &mut Context<Self>) {
+        if is_finder_recents(&dest_dir) { return; }
         let PastePlan { ready, conflicts, skipped_same_dir } = plan_paste_items(&srcs, &dest_dir, kind);
         if ready.is_empty() && conflicts.is_empty() {
             if kind == TransferKind::Move && skipped_same_dir > 0 {
@@ -2277,15 +2289,18 @@ impl Folio {
         let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else {
             return;
         };
+        let Some(common) = parent.ancestors().find(|dir| {
+            paths.iter().all(|p| p.parent().is_some_and(|parent| parent.starts_with(dir)))
+        }) else { return };
+        let common = common.to_owned();
         let dest = unique_child(&parent, "Archive.zip");
         cx.spawn(async move |this, cx| {
             cx.background_spawn(async move {
-                let names: Vec<String> = paths
-                    .iter()
-                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect();
-                // ditto can't zip several roots into one archive; zip can.
-                let _ = zip_command(&parent, &dest, &names).status();
+                // Keep distinct paths when Recents contains matching basenames.
+                let names = paths.iter()
+                    .map(|p| p.strip_prefix(&common).unwrap().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                let _ = zip_command(&common, &dest, &names).status();
             })
             .await;
             let _ = this.update(cx, |this, cx| {

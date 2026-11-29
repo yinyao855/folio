@@ -255,9 +255,8 @@ const PREVIEW_IMAGE_PX: f64 = 1280.0;
 pub(crate) fn build_preview_content(path: &Path, dark: bool) -> PreviewContent {
     let Ok(md) = fs::metadata(path) else { return PreviewContent::Nothing };
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if md.is_dir() && !matches!(ext.as_str(), "pages" | "numbers" | "key" | "rtfd") {
-        // App bundles and other packages read better as their icon/thumbnail.
-        if path.extension().is_some_and(|e| e == "app") {
+    if md.is_dir() {
+        if crate::fs_listing::is_macos_package(path) {
             return ql_thumbnail(path, PREVIEW_IMAGE_PX).map(PreviewContent::Image).unwrap_or(PreviewContent::Nothing);
         }
         return folder_listing(path);

@@ -1814,9 +1814,11 @@ fn drop_move_filter_excludes_same_dir_and_descendant() {
 
 #[test]
 fn finder_virtual_favorites_are_filtered() {
-    use crate::macos::is_finder_virtual_favorite;
+    use crate::macos::{FINDER_RECENTS_PATH, is_finder_virtual_favorite};
+    assert!(!is_finder_virtual_favorite(Path::new(FINDER_RECENTS_PATH)));
     for path in [
-        "/System/Library/CoreServices/Finder.app/Contents/Resources/MyLibraries/myDocuments.cannedSearch",
+        "/System/Library/CoreServices/Finder.app/Contents/Resources/MyLibraries/other.cannedSearch",
+        "/tmp/myDocuments.cannedSearch",
         "/System/Library/CoreServices/Finder.app/Contents/Resources",
         "/tmp/foo.CannedSearch",
         "/tmp/foo.savedSearch",
@@ -1826,6 +1828,123 @@ fn finder_virtual_favorites_are_filtered() {
     for path in ["/tmp/Documents", "/tmp/foo.savedSearch/ordinary", "/System/Library/CoreServices/Finder.app-copy"] {
         assert!(!is_finder_virtual_favorite(Path::new(path)), "{path}");
     }
+}
+
+#[test]
+fn saved_search_query_parses_raw_query_plist() {
+    use crate::macos::{finder_recents_query, parse_saved_search_query};
+
+    let bundle = scratch("recents-query");
+    let resources = bundle.join("Resources");
+    fs::create_dir(&resources).unwrap();
+    let plist = resources.join("search.savedSearch");
+    let nested = "<key>RawQueryDict</key><dict><key>RawQuery</key><string>nested</string></dict>";
+    for (raw, expected) in [("", "nested"), ("<key>RawQuery</key><string>a &amp;&amp; b</string>", "a && b")] {
+        let xml = format!(r#"<plist version="1.0"><dict>{nested}{raw}</dict></plist>"#);
+        assert_eq!(parse_saved_search_query(xml.as_bytes()).as_deref(), Some(expected));
+        fs::write(&plist, xml).unwrap();
+        assert!(Command::new("/usr/bin/plutil").args(["-convert", "binary1"]).arg(&plist).status().unwrap().success());
+        assert_eq!(finder_recents_query(&bundle), expected);
+    }
+    fs::write(&plist, b"invalid").unwrap();
+    assert!(finder_recents_query(&bundle).starts_with("(kMDItemLastUsedDate = "));
+    fs::remove_dir_all(bundle).unwrap();
+}
+
+#[test]
+fn mdfind_last_used_parses_filters_and_sorts_newest_first() {
+    use crate::macos::parse_mdfind_last_used;
+
+    let home = Path::new("/Users/test");
+    let mut output = Vec::new();
+    for (name, seconds) in [
+        ("Documents/with spaces.txt", 5), ("Library/Mobile Documents/notes", 2),
+        ("Library/CloudStorage/notes", 2), ("Library/Caches/ignored", 9),
+        ("Library/CloudStorageBackup/ignored", 9), (".hidden", 6),
+        ("folder/.hidden/notes", 3), ("nested/.Trash/deleted", 9),
+        ("Documents/with spaces.txt", 1), ("Downloads/notes", 1),
+    ] {
+        output.extend(format!("/Users/test/{name}\n kMDItemLastUsedDate = 1970-01-01 08:00:0{seconds} +0800\0").bytes());
+    }
+    output.extend_from_slice(b"/Users/test/invalid kMDItemLastUsedDate = bad\0/Users/test/null kMDItemLastUsedDate = (null)\0");
+    output.extend_from_slice(b"/Users/tester/outside kMDItemLastUsedDate = 1970-01-01 00:00:09 +0000\0\xff\0");
+
+    let item = |name: &str, secs| (home.join(name), Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)));
+    let expected = [
+        item("Documents/with spaces.txt", 5), item("Library/CloudStorage/notes", 2),
+        item("Library/Mobile Documents/notes", 2), item("Downloads/notes", 1),
+    ];
+    assert_eq!(parse_mdfind_last_used(&output, home, false, 300), expected);
+    assert_eq!(parse_mdfind_last_used(&output, home, false, 2), expected[..2]);
+    let mut hidden = expected.to_vec();
+    hidden.insert(0, item(".hidden", 6));
+    hidden.insert(2, item("folder/.hidden/notes", 3));
+    assert_eq!(parse_mdfind_last_used(&output, home, true, 300), hidden);
+}
+
+#[test]
+fn finder_recents_tab_has_no_parent_and_friendly_label() {
+    use crate::i18n::{favorite_display, Language};
+    let dir = crate::macos::fav_path("recents");
+    assert_eq!(dir, Path::new(crate::macos::FINDER_RECENTS_PATH));
+    assert_eq!(Tab::new(dir.clone()).parent_dir(), None);
+    for (language, label) in [(Language::En, "Recents"), (Language::ZhCn, "最近使用")] {
+        set_active_prefs(Prefs { language, ..Prefs::default() });
+        assert_eq!(path_label(&dir), label);
+        assert_eq!(favorite_display("recents"), label);
+    }
+    set_active_prefs(Prefs::default());
+}
+
+#[test]
+fn finder_recents_entries_use_real_targets_and_skip_vanished_files() {
+    use crate::fs_listing::recents_entries;
+
+    let dir = scratch("recents-metadata");
+    let folder = dir.join("folder");
+    let package = dir.join("slides.KEY");
+    let file = dir.join("report.txt");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&package).unwrap();
+    fs::write(&file, b"hello").unwrap();
+    let last_used = Some(SystemTime::UNIX_EPOCH);
+    let items = [file.clone(), dir.join("gone"), package.clone(), folder.clone()].map(|p| (p, last_used));
+    for full in [false, true] {
+        let rows = recents_entries(&items, full);
+        assert_eq!(rows.iter().map(|e| e.path(&dir)).collect::<Vec<_>>(), [file.clone(), package.clone(), folder.clone()]);
+        assert!(rows.iter().all(|e| e.loaded == full && e.target.is_some()));
+        assert!(!rows[0].is_dir && !rows[1].is_dir && rows[2].is_dir);
+        assert_eq!(rows[0].size, if full { 5 } else { 0 });
+        assert_eq!(rows[2].size, 0);
+        assert_eq!(rows[0].modified, if full { fs::metadata(&file).unwrap().modified().ok() } else { last_used });
+        assert_eq!(rows[0].created.is_some(), full);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn finder_recents_restores_spotlight_order_after_sorting_and_grouping() {
+    let mut tab = Tab::new(PathBuf::from(crate::macos::FINDER_RECENTS_PATH));
+    for name in ["z.pdf", "a.png", "b.pdf"] {
+        let mut e = entry(name, false, 0, None);
+        e.target = Some(Path::new("/Documents").join(name));
+        tab.entries.push(e);
+    }
+    let names = |tab: &Tab| tab.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    set_active_prefs(Prefs { group_by_kind: false, ..Prefs::default() });
+    tab.sort_key = SortKey::Name;
+    tab.resort();
+    assert_eq!(names(&tab), ["a.png", "b.pdf", "z.pdf"]);
+    set_active_prefs(Prefs { group_by_kind: true, ..Prefs::default() });
+    tab.sort_key = SortKey::None;
+    tab.resort();
+    assert_eq!(names(&tab), ["a.png", "z.pdf", "b.pdf"]);
+    assert_eq!(tab.group_marks.len(), 2);
+    set_active_prefs(Prefs { group_by_kind: false, ..Prefs::default() });
+    tab.resort();
+    assert!(tab.group_marks.is_empty());
+    assert_eq!(names(&tab), ["z.pdf", "a.png", "b.pdf"]);
+    set_active_prefs(Prefs::default());
 }
 
 #[test]

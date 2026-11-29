@@ -12,7 +12,7 @@ use crate::config::{home_dir, save_last_dir, write_path_list};
 use crate::fs_listing::{
     AnchorFallback, clear_column_cache, dir_sig, DirSig, fallback_anchor, FAST_LOAD_BUDGET,
     forget_column_listing, FsBatch, invalidate_path_caches, Listing, read_entries_result,
-    read_entries_fast_result, validate_listing_caches, SHOW_HIDDEN,
+    read_entries_fast_result, recents_entries, validate_listing_caches, SHOW_HIDDEN,
 };
 use crate::fs_ops::unique_child;
 use crate::keymap::{char_byte, next_word_boundary, prev_word_boundary};
@@ -64,6 +64,8 @@ impl Folio {
         }
         let tab = self.tab(pane);
         let dir = tab.current_dir.clone();
+        let recents = tab.is_finder_recents();
+        if recents { crate::macos::invalidate_finder_recents_cache(); }
         let revealed_hidden = tab.revealed_hidden.as_ref()
             .filter(|path| {
                 !SHOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -87,13 +89,21 @@ impl Folio {
             cx.background_spawn(async move {
                 // Stamp the signature *before* reading so a change racing the
                 // read bumps it again and the poller catches it next tick.
-                let sig = dir_sig(&d);
-                let mut entries = read_entries_fast_result(&d);
+                let sig = if recents { None } else { dir_sig(&d) };
+                // Pin this load's Spotlight snapshot across both passes, even when
+                // cloud-file stats take longer than the short shared cache lifetime.
+                let snapshot = recents.then(|| crate::macos::query_finder_recents(&d));
+                let mut entries = match &snapshot {
+                    Some(items) => items.as_ref().map(|items| recents_entries(items, false))
+                        .map_err(|e| std::io::Error::new(e.kind(), e.to_string())),
+                    None => read_entries_fast_result(&d),
+                };
                 if let Ok(rows) = &mut entries {
                     include_revealed_hidden(rows, revealed.as_deref());
                 }
                 *slot.0.lock().unwrap() = Some((sig, entries));
                 slot.1.notify_all();
+                snapshot
             })
         };
         if !same_dir {
@@ -118,7 +128,7 @@ impl Folio {
         }
 
         cx.spawn(async move |this, cx| {
-            fast.await;
+            let snapshot = fast.await;
             let pending = slot.0.lock().unwrap().take(); // None = applied above
             let current = this
                 .update(cx, |this, cx| {
@@ -137,7 +147,10 @@ impl Folio {
             // Fill full metadata in the background, then swap it in if still current.
             let d = dir.clone();
             let full = cx.background_spawn(async move {
-                let mut entries = read_entries_result(&d);
+                let mut entries = match snapshot {
+                    Some(items) => items.map(|items| recents_entries(&items, true)),
+                    None => read_entries_result(&d),
+                };
                 if let Ok(rows) = &mut entries {
                     include_revealed_hidden(rows, revealed_hidden.as_deref());
                 }
@@ -194,10 +207,10 @@ impl Folio {
             // Re-listing the folder we're showing: carry over the sizes/dates
             // we already know, so rows don't blank to "--" (or jump around in
             // a size/date sort) until the stat pass lands.
-            let known: HashMap<&str, &Entry> =
-                self.tab(pane).entries.iter().filter(|e| e.loaded).map(|e| (e.name.as_str(), e)).collect();
+            let known: HashMap<PathBuf, &Entry> =
+                self.tab(pane).entries.iter().filter(|e| e.loaded).map(|e| (e.path(&dir), e)).collect();
             for e in &mut entries {
-                if let Some(k) = known.get(e.name.as_str()).filter(|k| k.is_dir == e.is_dir && k.target == e.target) {
+                if let Some(k) = known.get(&e.path(&dir)).filter(|k| k.is_dir == e.is_dir) {
                     e.size = k.size;
                     e.modified = k.modified;
                     e.created = k.created;
@@ -210,6 +223,7 @@ impl Folio {
         }
         {
             let tab = self.tab_mut(pane);
+            tab.recents_order = None;
             tab.entries = entries;
             tab.listed = Some(dir.clone());
         }
@@ -285,7 +299,9 @@ impl Folio {
             if t.remote.is_some() {
                 continue;
             }
-            dirs.push(t.current_dir.clone());
+            if !t.is_finder_recents() {
+                dirs.push(t.current_dir.clone());
+            }
             if t.view == ViewMode::Columns {
                 dirs.extend(t.col_chain.iter().cloned());
             }
@@ -580,7 +596,7 @@ impl Folio {
                 let off = usize::from(
                     tab.find_query.is_none()
                         && prefs().show_parent
-                        && tab.current_dir.parent().is_some(),
+                        && tab.parent_dir().is_some(),
                 );
                 (tab.view, off)
             };
@@ -624,7 +640,8 @@ impl Folio {
         // App bundles are directories, but double-clicking one should *launch*
         // it like Finder — browse inside via right-click → Show Package Contents.
         let is_app = is_dir && path.extension().is_some_and(|e| e == "app");
-        if is_dir && !is_app {
+        let recent_package = self.tab(pane).is_finder_recents() && crate::fs_listing::is_macos_package(&path);
+        if is_dir && !is_app && !recent_package {
             self.navigate_in(pane, path, cx);
         } else if !is_app && self.tab(pane).remote.is_some() {
             // Remote file → download to ~/Downloads, then open it.
@@ -652,6 +669,7 @@ impl Folio {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "download".into());
         let dest_dir = dest_dir.unwrap_or_else(|| home_dir().join("Downloads"));
+        if crate::macos::is_finder_recents(&dest_dir) { return; }
         let local = unique_child(&dest_dir, &name);
         let remote = remote_path.to_string_lossy().into_owned();
         let use_system = prefs().ssh_use_system;
@@ -720,10 +738,12 @@ impl Folio {
         if self.tab(pane).remote.is_none() {
             save_last_dir(&dir);
             self.visits.record(&dir); // palette frecency
-            self.recents.retain(|p| p != &dir);
-            self.recents.insert(0, dir);
-            self.recents.truncate(RECENTS_CAP);
-            write_path_list("recents.txt", &self.recents);
+            if !crate::macos::is_finder_recents(&dir) {
+                self.recents.retain(|p| p != &dir);
+                self.recents.insert(0, dir);
+                self.recents.truncate(RECENTS_CAP);
+                write_path_list("recents.txt", &self.recents);
+            }
         }
 
         // Fast first paint + background metadata fill.

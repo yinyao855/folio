@@ -770,7 +770,8 @@ impl Folio {
                 }
             }
             KeyAction::OpenNewTab => {
-                if let Some(p) = anchor.filter(|p| p.is_dir()) {
+                let recents = self.tab(pane).is_finder_recents();
+                if let Some(p) = anchor.filter(|p| p.is_dir() && !(recents && crate::fs_listing::is_macos_package(p))) {
                     self.new_tab_in(pane, cx);
                     self.navigate_in(pane, p, cx);
                 }
@@ -1858,7 +1859,8 @@ impl Folio {
         if self.tab(pane).content_for.as_deref() == Some(term.as_str()) {
             return;
         }
-        let dir = self.tab(pane).current_dir.clone();
+        let tab = self.tab(pane);
+        let dir = if tab.is_finder_recents() { home_dir() } else { tab.current_dir.clone() };
         let gen = {
             let tab = self.tab_mut(pane);
             tab.content_gen += 1;

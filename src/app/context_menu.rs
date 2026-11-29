@@ -354,6 +354,30 @@ impl Folio {
     /// right-clicked entry (`None` = the background of the folder).
     fn menu_nodes_root(&self, pane: usize, target: Option<(PathBuf, bool)>) -> Vec<MenuNode> {
         let mut nodes: Vec<MenuNode> = Vec::new();
+        let recents = self.tab(pane).is_finder_recents();
+        if recents && target.is_none() {
+            let s = i18n::s();
+            return vec![
+                mi_hint(s.refresh, "⌘R", move |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.refresh_pane(pane, cx);
+                }),
+                MenuNode::Sub { label: s.view_menu.into(), items: self.view_nodes(pane) },
+                MenuNode::Sub {
+                    label: s.sort_by.into(),
+                    items: SortKey::ALL.iter().map(|&key| {
+                        mi_check(key.label(), self.tab(pane).sort_key == key, move |this, _, cx| {
+                            this.close_context_menu(cx);
+                            this.set_sort(pane, key, cx);
+                        })
+                    }).collect(),
+                },
+                mi_check(s.group_by_kind, prefs().group_by_kind, |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.toggle_group_by_kind(cx);
+                }),
+            ];
+        }
         let paste_n = pasteboard_file_paths().len();
         let on_background = target.is_none();
         if let Some((path, is_dir)) = target {
@@ -583,7 +607,7 @@ impl Folio {
             if self.panes.len() > 1 {
                 let other = 1 - pane.min(1);
                 let other_tab = self.tab(other);
-                if other_tab.remote.is_none() {
+                if other_tab.remote.is_none() && !other_tab.is_finder_recents() {
                     let dest = other_tab.current_dir.clone();
                     let where_ = path_label(&dest);
                     let (ts, d) = (targets.clone(), dest.clone());
@@ -597,6 +621,16 @@ impl Folio {
                         this.move_items(d.clone(), ts.clone(), cx);
                     }));
                 }
+            }
+            if recents {
+                let p = path.clone();
+                nodes.push(mi(i18n::s().show_in_enclosing_folder, move |this, _, cx| {
+                    this.close_context_menu(cx);
+                    if let Some(parent) = p.parent() {
+                        this.navigate_in(pane, parent.to_owned(), cx);
+                        this.reveal_in_pane(pane, p.clone(), cx);
+                    }
+                }));
             }
             if !many {
                 let p = path.clone();
@@ -651,7 +685,7 @@ impl Folio {
                     this.trash_items(pane, &ts, cx);
                 }));
             }
-            push_menu_sep(&mut nodes);
+            if !recents { push_menu_sep(&mut nodes); }
         } else if paste_n > 0 {
             let label = i18n::fmt_paste_label(paste_n, false);
             nodes.push(mi(label, move |this, _, cx| {
@@ -672,14 +706,16 @@ impl Folio {
                 push_menu_sep(&mut nodes);
             }
         }
-        nodes.push(mi_hint(i18n::s().new_folder, "⇧⌘N", move |this, window, cx| {
-            this.close_context_menu(cx);
-            this.new_folder(pane, window, cx);
-        }));
-        nodes.push(MenuNode::Sub {
-            label: i18n::s().new_file.into(),
-            items: self.new_file_nodes(pane),
-        });
+        if !recents {
+            nodes.push(mi_hint(i18n::s().new_folder, "⇧⌘N", move |this, window, cx| {
+                this.close_context_menu(cx);
+                this.new_folder(pane, window, cx);
+            }));
+            nodes.push(MenuNode::Sub {
+                label: i18n::s().new_file.into(),
+                items: self.new_file_nodes(pane),
+            });
+        }
         nodes
     }
 
@@ -1114,16 +1150,8 @@ impl Folio {
         let t = theme();
         let cur = self.tab(pane).sort_key;
         let asc = self.tab(pane).sort_asc;
-        const OPTS: &[SortKey] = &[
-            SortKey::None,
-            SortKey::Name,
-            SortKey::Kind,
-            SortKey::Modified,
-            SortKey::Created,
-            SortKey::Size,
-        ];
         let mut items: Vec<AnyElement> = Vec::new();
-        for (i, k) in OPTS.iter().enumerate() {
+        for (i, k) in SortKey::ALL.iter().enumerate() {
             let k = *k;
             let active = k == cur;
             let marker = if active {
@@ -1323,8 +1351,23 @@ impl Folio {
     /// The compact toolbar's view picker, as a small menu at (x, y).
     pub(super) fn open_view_menu(&mut self, pane: usize, x: f32, y: f32, cx: &mut Context<Self>) {
         self.active_pane = pane;
+        let nodes = self.view_nodes(pane);
+        self.context_menu = Some(ContextMenu {
+            x,
+            y,
+            target: None,
+            nodes,
+            open_sub: None,
+            flyout_scroll: ScrollHandle::new(),
+            sel_root: None,
+            sel_sub: None,
+        });
+        cx.notify();
+    }
+
+    fn view_nodes(&self, pane: usize) -> Vec<MenuNode> {
         let cur = self.tab(pane).view;
-        let nodes = [
+        [
             (ViewMode::List, i18n::s().as_list),
             (ViewMode::Icons, i18n::s().as_icons),
             (ViewMode::Columns, i18n::s().as_columns),
@@ -1337,17 +1380,6 @@ impl Folio {
                 this.set_view(pane, mode, cx);
             })
         })
-        .collect();
-        self.context_menu = Some(ContextMenu {
-            x,
-            y,
-            target: None,
-            nodes,
-            open_sub: None,
-            flyout_scroll: ScrollHandle::new(),
-            sel_root: None,
-            sel_sub: None,
-        });
-        cx.notify();
+        .collect()
     }
 }

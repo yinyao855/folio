@@ -599,6 +599,9 @@ pub(crate) struct Strings {
     pub(crate) no_actions: &'static str,
     pub(crate) terminal_placeholder: &'static str,
     pub(crate) sidebar_waterfall: &'static str,
+    pub(crate) finder_recents: &'static str,
+    pub(crate) show_in_enclosing_folder: &'static str,
+    pub(crate) refresh: &'static str,
     pub(crate) sidebar_favorites: &'static str,
     pub(crate) fda_title: &'static str,
     pub(crate) fda_body: &'static str,
@@ -707,6 +710,7 @@ pub(crate) fn kind_category_display(key: &str) -> &'static str {
 pub(crate) fn favorite_display(slug: &str) -> &'static str {
     let strings = s();
     match slug {
+        "recents" => strings.finder_recents,
         "home" => strings.home,
         "applications" => strings.applications,
         "desktop" => strings.desktop,

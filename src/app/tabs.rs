@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use crate::config::home_dir;
 use crate::fs_listing::column_entries;
 use crate::macos::{mq_log, ns_view_ptr, start_os_file_drag};
 use crate::model::{
-    Column, ColumnWidths, Pane, Resize, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER,
+    Column, ColumnWidths, Entry, Pane, Resize, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER,
     ScrollDrag, Tab, TAB_DRAG_LIVE, TabDrag, ViewMode,
 };
 use crate::prefs::prefs;
@@ -95,7 +96,7 @@ impl Folio {
             tab.selection = paths[lo..=hi].iter().cloned().collect();
         }
         let offset = usize::from(
-            self.tab(pane).find_query.is_none() && prefs().show_parent && self.tab(pane).current_dir.parent().is_some(),
+            self.tab(pane).find_query.is_none() && prefs().show_parent && self.tab(pane).parent_dir().is_some(),
         );
         let item = match self.tab(pane).view {
             ViewMode::Icons => ni / self.icon_cols(pane),
@@ -572,6 +573,16 @@ impl Folio {
         self.focus_entry(pane, path, cx);
     }
 
+    /// The virtual root shares its pane listing, including the user's sort order.
+    pub(super) fn pane_column_entries(&self, pane: usize, dir: &Path, cx: &Context<Self>) -> Cow<'_, [Entry]> {
+        let tab = self.tab(pane);
+        if tab.remote.is_none() && crate::macos::is_finder_recents(dir) {
+            Cow::Borrowed(&tab.entries)
+        } else {
+            Cow::Owned(column_entries(dir, cx))
+        }
+    }
+
     /// Shift-click range select within one Column-view column: select every item
     /// between the anchor and `target` in that column's listing. Falls back to a
     /// single selection when the anchor isn't in this column.
@@ -592,7 +603,7 @@ impl Folio {
                 None => return,
             }
         };
-        let paths: Vec<PathBuf> = column_entries(&dir, cx)
+        let paths: Vec<PathBuf> = self.pane_column_entries(pane, &dir, cx)
             .iter()
             .map(|e| e.path(&dir))
             .collect();
@@ -825,7 +836,7 @@ impl Folio {
         let i1 = (c1 / ROW_H).floor() as i64;
         // Row 0 is the ".." entry when present; offset to display indices.
         let has_parent =
-            self.tab(pane).find_query.is_none() && prefs().show_parent && self.tab(pane).current_dir.parent().is_some();
+            self.tab(pane).find_query.is_none() && prefs().show_parent && self.tab(pane).parent_dir().is_some();
         let off = i64::from(has_parent);
         let grouped = self.tab(pane).grouped();
         // Only touch the covered rows — cloning every path in the directory per
@@ -943,7 +954,7 @@ impl Folio {
             let row = row as usize;
             let find_active = tab.find_query.is_some();
             let has_parent =
-                !find_active && prefs().show_parent && tab.current_dir.parent().is_some();
+                !find_active && prefs().show_parent && tab.parent_dir().is_some();
             let count = if find_active {
                 tab.find_results.len()
             } else {
@@ -1163,7 +1174,7 @@ impl Folio {
         let offset = usize::from(
             self.tab(pane).find_query.is_none()
                 && prefs().show_parent
-                && self.tab(pane).current_dir.parent().is_some(),
+                && self.tab(pane).parent_dir().is_some(),
         );
         let item = match view {
             ViewMode::Icons => ni as usize / self.icon_cols(pane),
@@ -1208,7 +1219,7 @@ impl Folio {
 
         // Up / down within column k.
         let dir = dirs[k].clone();
-        let entries = column_entries(&dir, cx);
+        let entries = self.pane_column_entries(pane, &dir, cx);
         if entries.is_empty() {
             return;
         }
@@ -1228,7 +1239,7 @@ impl Folio {
     /// Select entry `idx` in column `k` of the Column view (keyboard-driven).
     fn column_set(&mut self, pane: usize, k: usize, dirs: &[PathBuf], idx: usize, cx: &mut Context<Self>) {
         let dir = dirs[k].clone();
-        let entries = column_entries(&dir, cx);
+        let entries = self.pane_column_entries(pane, &dir, cx);
         let Some(e) = entries.get(idx) else { return };
         let target = e.path(&dir);
         let is_dir = e.is_dir;

@@ -512,6 +512,8 @@ pub(crate) enum SortKey {
 }
 
 impl SortKey {
+    pub(crate) const ALL: &[Self] = &[Self::None, Self::Name, Self::Kind, Self::Modified, Self::Created, Self::Size];
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             SortKey::None => i18n::s().none,
@@ -538,7 +540,12 @@ pub(crate) enum RowRef {
 }
 
 impl Tab {
+    pub(crate) fn is_finder_recents(&self) -> bool {
+        self.remote.is_none() && crate::macos::is_finder_recents(&self.current_dir)
+    }
+
     pub(crate) fn parent_dir(&self) -> Option<PathBuf> {
+        if self.is_finder_recents() { return None; }
         if self.remote.is_none() && crate::macos::icloud_container_for_docs(&self.current_dir).is_some() {
             return Some(crate::macos::icloud_drive_root());
         }
@@ -550,7 +557,20 @@ impl Tab {
     pub(crate) fn resort(&mut self) {
         let (key, asc) = (self.sort_key, self.sort_asc);
         let p = prefs();
-        sort_entries(&mut self.entries, key, asc, p.folders_first);
+        let recents = self.is_finder_recents();
+        if recents && key == SortKey::None {
+            // Restore Spotlight order after changing the sort or turning off grouping.
+            if let Some(order) = &self.recents_order {
+                self.entries.sort_by_key(|e| e.target.as_ref().and_then(|path| order.get(path)).copied());
+            }
+        }
+        if recents && (key != SortKey::None || p.group_by_kind) && self.recents_order.is_none() {
+            self.recents_order = Some(self.entries.iter().enumerate()
+                .filter_map(|(i, e)| Some((e.target.clone()?, i))).collect());
+        }
+        if !recents || key != SortKey::None {
+            sort_entries(&mut self.entries, key, asc, p.folders_first);
+        }
         if p.group_by_kind {
             let reverse = key == SortKey::Kind && !asc;
             self.group_marks = group_entries_by_kind(&mut self.entries, reverse, p.folders_first);
@@ -689,6 +709,8 @@ pub(crate) enum ViewMode {
 pub(crate) struct Tab {
     pub(crate) current_dir: PathBuf,
     pub(crate) entries: Vec<Entry>,
+    /// Original positions in the current Spotlight listing before sorting or grouping.
+    pub(crate) recents_order: Option<HashMap<PathBuf, usize>>,
     /// Back/forward navigation history and our position within it.
     pub(crate) history: Vec<PathBuf>,
     pub(crate) hist_pos: usize,
@@ -789,6 +811,7 @@ impl Tab {
         Tab {
             current_dir: dir.clone(),
             entries: Vec::new(),
+            recents_order: None,
             history: vec![dir.clone()],
             hist_pos: 0,
             deepest: Some(dir),
@@ -1360,6 +1383,9 @@ pub(crate) fn format_size(is_dir: bool, size: u64) -> String {
 
 /// A short, human label for a path (last component; "/" → "Macintosh HD").
 pub(crate) fn path_label(p: &Path) -> String {
+    if crate::macos::is_finder_recents(p) {
+        return i18n::s().finder_recents.to_owned();
+    }
     if p.file_name() == Some(std::ffi::OsStr::new("com~apple~CloudDocs")) {
         return crate::i18n::s().icloud_drive.to_string();
     }

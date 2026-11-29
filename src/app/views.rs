@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::i18n;
-use crate::fs_listing::{column_entries, folder_size_lookup};
+use crate::fs_listing::folder_size_lookup;
 use crate::keymap::char_byte;
 use crate::macos::{
     cloud_badged_icon, icon_element, icon_element_sized, ns_view_ptr, PANE_W, pane_width,
@@ -415,33 +415,38 @@ impl Folio {
         };
         let mut segs: Vec<AnyElement> = Vec::new();
         let mut current_child = None;
-        let mut acc = PathBuf::new();
-        let mut idx = 0usize;
-        for comp in display.components() {
-            let (label, full) = match comp {
-                Component::RootDir => {
-                    acc.push("/");
-                    (root_label.clone(), acc.clone())
+        if tab.is_finder_recents() {
+            current_child = Some(0);
+            segs.push(breadcrumb_seg(pane * 4096, pane, path_label(&current_dir), current_dir.clone(), true, true, cx));
+        } else {
+            let mut acc = PathBuf::new();
+            let mut idx = 0usize;
+            for comp in display.components() {
+                let (label, full) = match comp {
+                    Component::RootDir => {
+                        acc.push("/");
+                        (root_label.clone(), acc.clone())
+                    }
+                    Component::Normal(s) => {
+                        acc.push(s);
+                        (s.to_string_lossy().into_owned(), acc.clone())
+                    }
+                    _ => continue,
+                };
+                if idx > 0 {
+                    segs.push(breadcrumb_sep());
                 }
-                Component::Normal(s) => {
-                    acc.push(s);
-                    (s.to_string_lossy().into_owned(), acc.clone())
+                let active = current_dir.starts_with(&full);
+                // Palette-on-click only for the crumb of the CURRENT dir, and only
+                // on local tabs (Reveal in Finder etc. make no sense for a remote
+                // path — there the crumb keeps its refresh/navigate behavior).
+                let is_current = full == current_dir && tab.remote.is_none();
+                if full == current_dir {
+                    current_child = Some(segs.len());
                 }
-                _ => continue,
-            };
-            if idx > 0 {
-                segs.push(breadcrumb_sep());
+                segs.push(breadcrumb_seg(pane * 4096 + idx, pane, label, full, active, is_current, cx));
+                idx += 1;
             }
-            let active = current_dir.starts_with(&full);
-            // Palette-on-click only for the crumb of the CURRENT dir, and only
-            // on local tabs (Reveal in Finder etc. make no sense for a remote
-            // path — there the crumb keeps its refresh/navigate behavior).
-            let is_current = full == current_dir && tab.remote.is_none();
-            if full == current_dir {
-                current_child = Some(segs.len());
-            }
-            segs.push(breadcrumb_seg(pane * 4096 + idx, pane, label, full, active, is_current, cx));
-            idx += 1;
         }
 
         // A long path scrolls sideways (trackpad, or the mouse wheel — which
@@ -774,7 +779,7 @@ impl Folio {
         // In find mode the list shows the filtered results (no ".." row);
         // otherwise the full directory with a leading ".." when there's a parent.
         let find_active = tab.find_query.is_some();
-        let has_parent = !find_active && prefs().show_parent && tab.current_dir.parent().is_some();
+        let has_parent = !find_active && prefs().show_parent && tab.parent_dir().is_some();
         let item_count = if find_active {
             tab.find_results.len()
         } else {
@@ -908,7 +913,7 @@ impl Folio {
                         let widths = this.fitted_widths(pane);
                         let tab = this.tab(pane);
                         let find_active = tab.find_query.is_some();
-                        let has_parent = !find_active && prefs().show_parent && tab.current_dir.parent().is_some();
+                        let has_parent = !find_active && prefs().show_parent && tab.parent_dir().is_some();
                         let base_dir = tab.current_dir.clone();
                         let mut items: Vec<AnyElement> = Vec::with_capacity(range.len());
 
@@ -1211,10 +1216,10 @@ impl Folio {
 
         let mut cols: Vec<AnyElement> = Vec::new();
         for (i, dir) in dirs.iter().enumerate() {
-            let entries = column_entries(dir, cx);
+            let entries = self.pane_column_entries(pane, dir, cx);
             let next_dir = dirs.get(i + 1).cloned();
             let mut rows: Vec<AnyElement> = Vec::new();
-            for e in &entries {
+            for e in entries.iter() {
                 let target = e.path(dir);
                 let selected = next_dir.as_deref() == Some(target.as_path())
                     || anchor.as_deref() == Some(target.as_path())
