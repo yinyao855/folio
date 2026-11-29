@@ -41,7 +41,7 @@ use crate::macos::{
     folder_dir_path, ICON_CACHE, icon_key, icon_tiff, rescan_sidebar_now,
 };
 use crate::model::{
-    BatchRename, ClipboardMode, ColumnWidths, ConflictDialog, ContextMenu, FileClipboard, FOLDER_KEY, format_size, Group, InfoPanel,
+    BatchRename, ClipboardMode, ColumnWidths, ConfirmDropMove, ConflictDialog, ContextMenu, FileClipboard, FOLDER_KEY, format_size, Group, InfoPanel,
     items_label, PaletteItem, Pane, Rename, Resize, ScrollDrag, SidebarTarget, SPLIT_ANIM_MS, Tab,
     TAB_DRAG_LIVE, TabDrag, TextField, TITLEBAR_H, ViewMode,
 };
@@ -121,6 +121,8 @@ pub(crate) struct Folio {
     /// A (re)build is in flight; when the current index finished building;
     /// and whether an in-app file operation has since made it stale.
     index_building: bool,
+    index_started: bool,
+    fda_prompt: bool,
     index_built: Option<Instant>,
     index_dirty: bool,
     /// How long the last build took (scales the refresh interval).
@@ -134,6 +136,7 @@ pub(crate) struct Folio {
     sort_menu: Option<(usize, f32, f32)>,
     /// Pending "move to Trash" confirmation: (pane, paths).
     confirm_delete: Option<(usize, Vec<PathBuf>)>,
+    confirm_drop_move: Option<ConfirmDropMove>,
     conflict_dialog: Option<ConflictDialog>,
     /// Monotonic counter tagging each directory load (for stale-result guards).
     next_load_gen: u64,
@@ -161,6 +164,7 @@ pub(crate) struct Folio {
     /// State of the self-updater's banner. `None` = up to date / not checked /
     /// dismissed.
     update: Option<UpdateStatus>,
+    pub(crate) inspector_closed: bool,
     /// Current page of the inspector's PDF preview (0-based; reset on focus).
     preview_page: usize,
     /// Preview pipeline: newest request id (older results are dropped), the
@@ -242,6 +246,7 @@ pub(crate) struct Folio {
 
 impl Folio {
     pub(crate) fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        let has_full_disk_access = crate::macos::has_full_disk_access();
         ensure_base_icons(); // real folder/file icons ready before first render
         ensure_sidebar_icons(); // Applications/Documents/… + Mac/home icons
         ensure_dynamic_sidebar_icons(); // cloud providers + mounted volumes
@@ -341,21 +346,52 @@ impl Folio {
         // sidebar when the set of /Volumes entries changes, so a new USB stick
         // shows up without waiting for some unrelated repaint.
         cx.spawn(async move |this, cx| {
-            let names = || -> Vec<std::ffi::OsString> {
-                let mut v: Vec<_> = fs::read_dir("/Volumes")
-                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
-                    .unwrap_or_default();
-                v.sort();
-                v
-            };
-            let mut last = names();
+            let mut previous_access = has_full_disk_access;
+            let mut last_volumes = Vec::new();
+            let mut favorites = (Vec::new(), false);
+            let mut cloud = (Vec::new(), false);
             loop {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
-                let now = names();
-                if now != last {
-                    last = now;
-                    cx.background_spawn(async { rescan_sidebar_now() }).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let Ok(needs_index) = this.update(cx, |this, _| !this.index_started) else { break };
+                let (access, volumes, volumes_changed, pins, providers) = cx.background_spawn(async move {
+                    let access = crate::macos::refresh_full_disk_access();
+                    let mut volumes = Vec::new();
+                    if access {
+                        if let Ok(children) = fs::read_dir("/Volumes") {
+                            volumes.extend(children.flatten().map(|e| e.file_name()));
+                            volumes.sort();
+                        }
+                    }
+                    let access_changed = access != previous_access || (access && needs_index);
+                    if access_changed {
+                        crate::macos::rescan_favorites_now();
+                    }
+                    let volumes_changed = volumes != last_volumes;
+                    if access_changed || volumes_changed {
+                        rescan_sidebar_now();
+                    }
+                    let pins = (crate::macos::sidebar_favorites(), crate::macos::finder_favorites_needs_permission());
+                    let providers = (crate::macos::sidebar_locations().0, crate::macos::cloud_storage_needs_permission());
+                    (access, volumes, volumes_changed, pins, providers)
+                }).await;
+                let granted = access && (!previous_access || needs_index);
+                let changed = access != previous_access || volumes_changed || pins != favorites || providers != cloud;
+                previous_access = access;
+                last_volumes = volumes;
+                favorites = pins;
+                cloud = providers;
+                if granted || changed {
+                    if this.update(cx, |this, cx| {
+                        if granted {
+                            ensure_sidebar_icons();
+                            this.fda_prompt = false;
+                            if !this.index_started {
+                                this.build_index(cx);
+                            }
+                        }
+                        ensure_dynamic_sidebar_icons();
+                        cx.notify();
+                    }).is_err() {
                         break;
                     }
                 }
@@ -549,6 +585,8 @@ impl Folio {
             palette_scroll: ScrollHandle::new(),
             index: None,
             index_building: false,
+            index_started: false,
+            fda_prompt: !has_full_disk_access,
             index_built: None,
             index_dirty: false,
             index_build_time: Duration::ZERO,
@@ -557,6 +595,7 @@ impl Folio {
             rename: None,
             sort_menu: None,
             confirm_delete: None,
+            confirm_drop_move: None,
             conflict_dialog: None,
             next_load_gen: 0,
             watcher,
@@ -571,6 +610,7 @@ impl Folio {
             term_focused: false,
             term_scroll: ScrollHandle::new(),
             update: None,
+            inspector_closed: false,
             preview_page: 0,
             preview_req: 0,
             preview_loading: None,
@@ -753,7 +793,7 @@ impl Folio {
             let (mut files, mut folders, mut bytes) = (0usize, 0usize, 0u64);
             if sel <= 5000 {
                 for e in tab.entries.iter() {
-                    if tab.selection.contains(&dir.join(&e.name)) {
+                    if tab.selection.contains(&e.path(dir)) {
                         if e.is_dir {
                             folders += 1;
                         } else {
@@ -1027,12 +1067,36 @@ impl Folio {
         Some(bar.into_any_element())
     }
 
+    /// Fetch the wrapper's app-badged icon, but cache it under its browsable Documents path.
+    pub(crate) fn prewarm_container_icons(entries: &[crate::model::Entry], cx: &Context<Self>) {
+        use crate::macos::{has_dir_icon_cached, icloud_container_for_docs, store_dir_icon};
+        for target in entries.iter().filter_map(|e| e.target.as_ref()) {
+            if has_dir_icon_cached(target) {
+                continue;
+            }
+            // Reserve the key so the full listing and Column view share this job.
+            store_dir_icon(target, None);
+            let target = target.clone();
+            cx.spawn(async move |this, cx| {
+                let source = icloud_container_for_docs(&target).unwrap_or_else(|| target.clone());
+                if let Some(tiff) = icon_tiff(&source) {
+                    let icon = cx.background_spawn(async move { decode_icon(&tiff) }).await;
+                    store_dir_icon(&target, icon);
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            }).detach();
+        }
+    }
+
     /// Build macOS file-type icons for the current directory off the render
     /// thread, one file-type at a time, yielding between each so scrolling stays
     /// smooth. Until an icon is ready the row shows the emoji placeholder.
     pub(crate) fn prewarm_icons(&self, cx: &mut Context<Self>) {
         let mut seen: HashSet<String> = HashSet::new();
         let mut jobs: Vec<(String, PathBuf)> = Vec::new();
+        for pane in &self.panes {
+            Self::prewarm_container_icons(&pane.active_tab().entries, cx);
+        }
         ICON_CACHE.with(|cache| {
             let cache = cache.borrow();
             let mut has_dir = false;
@@ -1044,7 +1108,7 @@ impl Folio {
                         has_dir = true;
                         continue;
                     }
-                    let path = tab.current_dir.join(&entry.name);
+                    let path = entry.path(&tab.current_dir);
                     if let Some(key) = icon_key(&path) {
                         // Skip types we've already built or already queued.
                         if cache.contains_key(&key) || !seen.insert(key.clone()) {
@@ -1555,6 +1619,9 @@ impl Render for Folio {
         if self.confirm_delete.is_some() {
             root = root.child(self.render_confirm_delete(cx));
         }
+        if self.confirm_drop_move.is_some() {
+            root = root.child(self.render_confirm_drop_move(cx));
+        }
         if self.conflict_dialog.is_some() {
             root = root.child(self.render_conflict_dialog(cx));
         }
@@ -1581,6 +1648,9 @@ impl Render for Folio {
         }
         if self.new_file_dialog.is_some() {
             root = root.child(self.render_new_file_dialog(cx));
+        }
+        if self.fda_prompt {
+            root = root.child(self.render_fda_prompt(cx));
         }
         if prefs().show_fps {
             root = root.child(fps_overlay());

@@ -30,7 +30,7 @@ use crate::macos::{
     pasteboard_change_count, pasteboard_file_paths, removebg_path, run_with_deadline,
 };
 use crate::model::{
-    BatchMode, BatchRename, CloudSync, ConflictDialog, ConflictEntry,
+    BatchMode, BatchRename, CloudSync, ConfirmDropMove, ConflictDialog, ConflictEntry,
     format_date, format_size, group_digits, InfoPanel,
     mode_string, path_label, Rename, RENAME_ERR_COLOR, ViewMode,
 };
@@ -50,6 +50,13 @@ pub(crate) struct PastePlan {
     pub(crate) ready: Vec<TransferItem>,
     pub(crate) conflicts: Vec<ConflictEntry>,
     pub(crate) skipped_same_dir: usize,
+}
+
+pub(crate) fn filter_drop_move_sources(dest_dir: &Path, srcs: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !dest_dir.is_dir() {
+        return Vec::new();
+    }
+    srcs.into_iter().filter(|src| src.parent() != Some(dest_dir) && !dest_dir.starts_with(src)).collect()
 }
 
 pub(crate) fn plan_paste_items(srcs: &[PathBuf], dest_dir: &Path, kind: TransferKind) -> PastePlan {
@@ -452,14 +459,8 @@ impl Folio {
     /// already there, a folder into itself/its own descendant, and anything
     /// whose name is taken in the destination (never clobbers).
     pub(super) fn move_items(&mut self, dest_dir: PathBuf, srcs: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if !dest_dir.is_dir() {
-            return;
-        }
-        let pairs: Vec<(PathBuf, PathBuf)> = srcs
+        let pairs: Vec<(PathBuf, PathBuf)> = filter_drop_move_sources(&dest_dir, srcs)
             .into_iter()
-            .filter(|src| {
-                src.parent() != Some(dest_dir.as_path()) && dest_dir != *src && !dest_dir.starts_with(src)
-            })
             .filter_map(|src| {
                 let dest = dest_dir.join(src.file_name()?);
                 (fs::symlink_metadata(&dest).is_err()).then_some((src, dest))
@@ -1251,8 +1252,40 @@ impl Folio {
                 self.upload_to_remote(pane, dest_dir, locals, cx);
             }
         } else {
-            self.move_items(dest_dir, srcs, cx);
+            let srcs = filter_drop_move_sources(&dest_dir, srcs);
+            if !srcs.is_empty() {
+                self.confirm_drop_move = Some(ConfirmDropMove { pane, dest_dir, srcs });
+                cx.notify();
+            }
         }
+    }
+
+    pub(super) fn confirm_drop_move_proceed(&mut self, cx: &mut Context<Self>) {
+        if let Some(drop) = self.confirm_drop_move.take() {
+            self.plan_transfer(drop.pane, drop.dest_dir, drop.srcs, TransferKind::Move, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_confirm_drop_move(&self, cx: &Context<Self>) -> impl IntoElement {
+        let drop = self.confirm_drop_move.as_ref().expect("only when open");
+        let s = i18n::s();
+        let t = theme();
+        let button = |id, label: &'static str| div().id(id).px_3().py_1().rounded_md().cursor_pointer().child(label);
+        modal_backdrop(cx.listener(|this, _, _, cx| { this.confirm_drop_move = None; cx.notify(); }))
+            .child(div().w(px(440.0)).max_w_full().p_5().rounded_lg().shadow_lg()
+                .bg(rgb(t.surface)).text_color(rgb(t.text)).flex().flex_col().gap_3()
+                .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(s.confirm_drop_title))
+                .child(div().id("drop-sources").max_h(px(180.0)).overflow_y_scroll()
+                    .children(drop.srcs.iter().map(|p| div().child(path_label(p)))))
+                .child(div().text_xs().text_color(rgb(t.text_muted)).child(s.move_destination))
+                .child(drop.dest_dir.display().to_string())
+                .child(div().flex().justify_end().gap_2()
+                    .child(button("drop-cancel", s.cancel_move).bg(rgb(t.hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.confirm_drop_move = None; cx.notify(); })))
+                    .child(button("drop-confirm", s.confirm_move).bg(rgb(t.selected))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_drop_move_proceed(cx)))) ))
     }
 
     // ----- inline rename -----
@@ -1793,7 +1826,7 @@ impl Folio {
     /// Compute a folder's total size in the background (once) and cache it, then
     /// repaint so List view can show it. No-op if cached or already computing.
     pub(super) fn ensure_folder_size(&self, dir: PathBuf, cx: &mut Context<Self>) {
-        if folder_size_lookup(&dir).is_some() {
+        if !crate::macos::has_full_disk_access() || folder_size_lookup(&dir).is_some() {
             return;
         }
         let pending = FOLDER_SIZE_PENDING.get_or_init(|| Mutex::new(HashSet::new()));
@@ -2112,10 +2145,17 @@ impl Folio {
             return;
         }
         let kind = if force_move || clear_cut_on_start { TransferKind::Move } else { TransferKind::Copy };
+        self.plan_transfer(pane, dest_dir, srcs, kind, clear_cut_on_start, cx);
+    }
+
+    fn plan_transfer(&mut self, pane: usize, dest_dir: PathBuf, srcs: Vec<PathBuf>, kind: TransferKind,
+                     clear_cut_on_start: bool, cx: &mut Context<Self>) {
         let PastePlan { ready, conflicts, skipped_same_dir } = plan_paste_items(&srcs, &dest_dir, kind);
         if ready.is_empty() && conflicts.is_empty() {
             if kind == TransferKind::Move && skipped_same_dir > 0 {
-                self.clear_cut_clipboard(cx);
+                if clear_cut_on_start {
+                    self.clear_cut_clipboard(cx);
+                }
                 self.set_notice(i18n::s().already_in_folder.into(), cx);
             }
             return;

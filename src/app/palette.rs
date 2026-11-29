@@ -17,7 +17,7 @@ use crate::keymap::{
 };
 use crate::macos::{cloud_kind, cloudctl_path, icon_element, ns_view_ptr, show_share_picker};
 use crate::model::{
-    Action, ClipboardMode, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
+    Action, ClipboardMode, Entry, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
     SortKey, Tab, TextField, ViewMode,
 };
 use crate::prefs::{apply_prefs, palette_alpha, prefs};
@@ -37,9 +37,10 @@ impl Folio {
     /// (Re)build the ~/ fuzzy index on a background thread, then swap it in.
     /// The previous index keeps serving searches until the new one lands.
     pub(crate) fn build_index(&mut self, cx: &mut Context<Self>) {
-        if self.index_building {
+        if self.index_building || !crate::macos::has_full_disk_access() {
             return;
         }
+        self.index_started = true;
         self.index_building = true;
         self.index_dirty = false;
         cx.spawn(async move |this, cx| {
@@ -190,44 +191,30 @@ impl Folio {
                 return;
             }
 
-            let mut scored: Vec<(i32, String, bool)> = list_dir_names(&base)
-                .into_iter()
-                .map(|(name, is_dir)| {
-                    let score = if partial.is_empty() {
-                        0
-                    } else {
-                        match_score(&partial, &name)
-                    };
-                    (score, name, is_dir)
-                })
-                .collect();
-
-            if partial.is_empty() {
-                // Directories first, then alphabetical.
-                scored.sort_by(|a, b| {
-                    b.2.cmp(&a.2)
-                        .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-                });
-            } else {
-                // Best match first; ties → dirs first, then alphabetical.
-                scored.sort_by(|a, b| {
-                    b.0.cmp(&a.0)
-                        .then_with(|| b.2.cmp(&a.2))
-                        .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-                });
-            }
+            let mut entries: Vec<_> = list_dir_names(&base).into_iter()
+                .map(|(name, is_dir)| Entry::unloaded(name, is_dir)).collect();
+            crate::fs_listing::append_icloud_app_containers(&base, &mut entries, false);
+            let mut scored: Vec<_> = entries.into_iter().map(|entry| {
+                let score = if partial.is_empty() { 0 } else { match_score(&partial, &entry.name) };
+                (score, entry)
+            }).collect();
+            scored.sort_by(|(score_a, a), (score_b, b)| {
+                score_b.cmp(score_a)
+                    .then_with(|| b.is_dir.cmp(&a.is_dir))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
 
             self.palette_items = scored
                 .into_iter()
                 .take(50)
-                .map(|(_, name, is_dir)| {
-                    let path = base.join(&name);
+                .map(|(_, entry)| {
+                    let path = entry.path(&base);
                     let subtitle = path.to_string_lossy().into_owned();
                     PaletteItem {
-                        title: name,
+                        title: entry.name,
                         subtitle,
-                        action: Action::Open(path, is_dir),
-                        is_dir,
+                        action: Action::Open(path, entry.is_dir),
+                        is_dir: entry.is_dir,
                         title_hl: Vec::new(),
                         subtitle_hl: Vec::new(),
                     }
@@ -462,7 +449,7 @@ impl Folio {
     /// compose ~ + Space → "~", ´ + e → "é", Japanese input, …) instead of
     /// raw key events.
     pub(super) fn text_field(&self) -> Option<TextField> {
-        if self.ssh_ask || self.server_dialog.is_some() {
+        if self.fda_prompt || self.ssh_ask || self.server_dialog.is_some() {
             return None;
         }
         if self.new_file_dialog.is_some() {
@@ -471,7 +458,7 @@ impl Folio {
         if self.group_dialog.is_some() {
             return Some(TextField::Group);
         }
-        if self.confirm_delete.is_some() || self.conflict_dialog.is_some() {
+        if self.confirm_delete.is_some() || self.confirm_drop_move.is_some() || self.conflict_dialog.is_some() {
             return None;
         }
         if self.shortcut_help.is_some() {
@@ -776,7 +763,7 @@ impl Folio {
                 self.paste_into_pane(pane, dest, action == KeyAction::PasteMove, cx);
             }
             KeyAction::GoParent => {
-                if let Some(parent) = self.tab(pane).current_dir.parent().map(Path::to_path_buf) {
+                if let Some(parent) = self.tab(pane).parent_dir() {
                     let from = self.tab(pane).current_dir.clone();
                     self.navigate_in(pane, parent, cx);
                     self.reveal_in_pane(pane, from, cx);
@@ -850,6 +837,13 @@ impl Folio {
         let cmd = ks.modifiers.platform;
         let key = ks.key.as_str();
 
+        if self.fda_prompt {
+            if key == "escape" {
+                self.fda_prompt = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.new_file_dialog.is_some() {
             match key {
                 "escape" => self.close_new_file_dialog(cx),
@@ -869,6 +863,14 @@ impl Folio {
             return;
         }
 
+        if self.confirm_drop_move.is_some() {
+            match key {
+                "enter" => self.confirm_drop_move_proceed(cx),
+                "escape" => { self.confirm_drop_move = None; cx.notify(); }
+                _ => {}
+            }
+            return;
+        }
         if self.conflict_dialog.is_some() {
             if key == "escape" {
                 self.cancel_conflict_dialog(cx);
@@ -1117,7 +1119,7 @@ impl Folio {
             } else if !cmd && key == "enter" {
                 let hovered = self.hovered.clone().filter(|(hp, p)| {
                     *hp < self.panes.len()
-                        && p.parent() == Some(self.tab(*hp).current_dir.as_path())
+                        && self.tab(*hp).entries.iter().any(|entry| entry.path(&self.tab(*hp).current_dir) == *p)
                         && p.exists()
                 });
                 if let Some((hpane, p)) = hovered {
@@ -1803,7 +1805,7 @@ impl Folio {
                 continue;
             }
             if let Some(hits) = content_ready {
-                if !hits.contains(&dir.join(&e.name)) {
+                if !hits.contains(&e.path(&dir)) {
                     continue;
                 }
             }
@@ -1903,7 +1905,7 @@ impl Folio {
                 let tab = self.tab(pane);
                 if let Some(&i) = tab.find_results.first() {
                     let entry = &tab.entries[i];
-                    let target = tab.current_dir.join(&entry.name);
+                    let target = entry.path(&tab.current_dir);
                     let is_dir = entry.is_dir;
                     let t = self.tab_mut(pane);
                     t.find_query = None;

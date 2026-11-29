@@ -476,10 +476,10 @@ impl Folio {
         if tab.find_query.is_some() {
             tab.find_results
                 .iter()
-                .map(|&i| dir.join(&tab.entries[i].name))
+                .map(|&i| tab.entries[i].path(dir))
                 .collect()
         } else {
-            tab.entries.iter().map(|e| dir.join(&e.name)).collect()
+            tab.entries.iter().map(|e| e.path(dir)).collect()
         }
     }
 
@@ -496,7 +496,7 @@ impl Folio {
                 let dir = tab.current_dir.clone();
                 tab.entries
                     .iter()
-                    .find(|e| dir.join(&e.name) == path)
+                    .find(|e| e.path(&dir) == path)
                     .map(|e| e.size)
                     .unwrap_or(0)
             };
@@ -594,7 +594,7 @@ impl Folio {
         };
         let paths: Vec<PathBuf> = column_entries(&dir, cx)
             .iter()
-            .map(|e| dir.join(&e.name))
+            .map(|e| e.path(&dir))
             .collect();
         let to = paths.iter().position(|p| p == &target);
         let from = self
@@ -644,6 +644,7 @@ impl Folio {
         if self.marquee_click_suppressed() {
             return;
         }
+        self.inspector_closed = false;
         self.active_pane = pane;
         self.term_focused = false;
         let mods = ev.modifiers();
@@ -857,7 +858,7 @@ impl Folio {
                 } else {
                     di
                 };
-                sel.insert(tab.current_dir.join(&tab.entries[ix].name));
+                sel.insert(tab.entries[ix].path(&tab.current_dir));
             }
         }
         self.tab_mut(pane).selection = sel;
@@ -1059,6 +1060,7 @@ impl Folio {
         ev: &ClickEvent,
         cx: &mut Context<Self>,
     ) {
+        self.inspector_closed = false;
         self.active_pane = pane;
         self.term_focused = false;
         let mods = ev.modifiers();
@@ -1215,7 +1217,7 @@ impl Folio {
         } else {
             self.tab(pane).anchor.clone()
         };
-        let cur = sel_k.and_then(|p| entries.iter().position(|e| dir.join(&e.name) == p));
+        let cur = sel_k.and_then(|p| entries.iter().position(|e| e.path(&dir) == p));
         let ni = match cur {
             Some(i) => (i as i32 + dy).clamp(0, entries.len() as i32 - 1) as usize,
             None => 0,
@@ -1228,7 +1230,7 @@ impl Folio {
         let dir = dirs[k].clone();
         let entries = column_entries(&dir, cx);
         let Some(e) = entries.get(idx) else { return };
-        let target = dir.join(&e.name);
+        let target = e.path(&dir);
         let is_dir = e.is_dir;
         {
             let tab = self.tab_mut(pane);

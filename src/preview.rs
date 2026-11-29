@@ -254,14 +254,14 @@ const PREVIEW_IMAGE_PX: f64 = 1280.0;
 /// picks the syntax-highlighting palette.
 pub(crate) fn build_preview_content(path: &Path, dark: bool) -> PreviewContent {
     let Ok(md) = fs::metadata(path) else { return PreviewContent::Nothing };
-    if md.is_dir() {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if md.is_dir() && !matches!(ext.as_str(), "pages" | "numbers" | "key" | "rtfd") {
         // App bundles and other packages read better as their icon/thumbnail.
         if path.extension().is_some_and(|e| e == "app") {
             return ql_thumbnail(path, PREVIEW_IMAGE_PX).map(PreviewContent::Image).unwrap_or(PreviewContent::Nothing);
         }
         return folder_listing(path);
     }
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if let Some(listing) = archive_listing(path, &name) {
         return listing;
@@ -1252,14 +1252,14 @@ pub(crate) fn render_md_block(b: &MdBlock) -> AnyElement {
             .text_color(rgb(t.text_muted))
             .child(md_styled(text))
             .into_any_element(),
-        MdBlock::Code(code) => div()
-            .p_2()
-            .rounded_md()
-            .bg(Theme::alpha(t.text, 0x10))
-            .text_xs()
-            .font_family("Menlo")
-            .children(code.lines().take(400).map(|l| div().whitespace_nowrap().child(l.replace('\t', "    "))))
-            .into_any_element(),
+        MdBlock::Code(code) => {
+            let lines: Vec<_> = code.lines().take(400).map(|line| line.replace('\t', "    ")).collect();
+            let columns = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+            div().flex_none().min_w(px(16.0 + columns as f32 * 7.4)).p_2().rounded_md()
+                .bg(Theme::alpha(t.text, 0x10)).text_xs().font_family("Menlo")
+                .children(lines.into_iter().map(|line| div().whitespace_nowrap().child(line)))
+                .into_any_element()
+        }
         MdBlock::Rule => div().h(px(1.0)).bg(rgb(t.border)).into_any_element(),
     }
 }

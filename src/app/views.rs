@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, CursorStyle, div, ease_out_quint,
-    ExternalPaths, ImageSource, img, MouseButton, MouseDownEvent, ObjectFit, point, prelude::*,
+    ExternalPaths, FontWeight, ImageSource, img, MouseButton, MouseDownEvent, ObjectFit, point, prelude::*,
     px, rgb, rgba, ScrollWheelEvent, SharedString, uniform_list,
 };
 
@@ -24,13 +24,43 @@ use crate::preview::lookup_preview;
 use crate::theme::{Theme, theme};
 use crate::ui_widgets::{
     breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, entry_opacity, file_row,
-    group_header_row, header_cell, icon_cell, nav_arrow, restrict_scroll_axis,
+    group_header_row, header_cell, icon_cell, modal_backdrop, nav_arrow, restrict_scroll_axis,
     static_scrollbar_thumb, tip,
 };
 use super::Folio;
 
 
 impl Folio {
+
+    pub(super) fn render_fda_prompt(&self, cx: &Context<Self>) -> impl IntoElement {
+        let s = i18n::s();
+        let t = theme();
+        let button = |id, label: &'static str| {
+            div().id(id).px_3().py_1().rounded_md().cursor_pointer().child(label)
+        };
+        modal_backdrop(cx.listener(|this, _, _, cx| {
+            this.fda_prompt = false;
+            cx.notify();
+        })).child(
+            div().w(px(440.0)).max_w_full().p_5().rounded_lg().shadow_lg()
+                .bg(rgb(t.surface)).text_color(rgb(t.text)).flex().flex_col().gap_3()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(s.fda_title))
+                .child(div().text_color(rgb(t.text_muted)).child(s.fda_body))
+                .child(div().flex().justify_end().gap_2()
+                    .child(button("fda-later", s.fda_later).bg(rgb(t.hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.fda_prompt = false;
+                            cx.notify();
+                        })))
+                    .child(button("fda-settings", s.fda_settings).bg(rgb(t.accent)).text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            crate::macos::open_full_disk_access_settings(cx);
+                            this.fda_prompt = false;
+                            cx.notify();
+                        })))),
+        )
+    }
 
     /// A floating, draggable scrollbar thumb sized/positioned from the list's
     /// scroll state. Returns `None` when the content fits (or isn't measured yet).
@@ -657,7 +687,7 @@ impl Folio {
         }
         let tab = self.tab(pane);
         let view = tab.view;
-        let empty_folder = !tab.loading && tab.entries.is_empty() && tab.find_query.is_none();
+        let empty_folder = tab.listed.as_ref() == Some(&tab.current_dir) && !tab.loading && tab.entries.is_empty() && tab.find_query.is_none();
         // Highlight the active pane's border (only meaningful when split).
         let split = self.panes.len() > 1;
         let active = pane == self.active_pane;
@@ -885,8 +915,7 @@ impl Folio {
                         for ix in range {
                             let row_key = pane * 100_000 + ix;
                             if has_parent && ix == 0 {
-                                let parent =
-                                    base_dir.parent().unwrap_or(Path::new("/")).to_path_buf();
+                                let parent = tab.parent_dir().expect("parent row");
                                 let icon = icon_element(&parent, true);
                                 items.push(
                                     file_row(
@@ -968,7 +997,7 @@ impl Folio {
                             let entry_size = entry.size;
                             let modified = entry.modified;
                             let entry_loaded = entry.loaded;
-                            let target = base_dir.join(&name);
+                            let target = entry.path(&base_dir);
                             let cloud = this.cloud_state(&target, is_dir);
                             // Folder sizes: look up the cached total, kicking off
                             // a background sum on first sight (List view only).
@@ -1148,7 +1177,7 @@ impl Folio {
                                 let entry = &tab.entries[entry_ix];
                                 let name = entry.name.clone();
                                 let is_dir = entry.is_dir;
-                                let target = base_dir.join(&name);
+                                let target = entry.path(&base_dir);
                                 let selected = tab.selection.contains(&target);
                                 let ctx_active = this.is_ctx_target(&target);
                                 let is_cut = this.is_cut_path(&target);
@@ -1186,7 +1215,7 @@ impl Folio {
             let next_dir = dirs.get(i + 1).cloned();
             let mut rows: Vec<AnyElement> = Vec::new();
             for e in &entries {
-                let target = dir.join(&e.name);
+                let target = e.path(dir);
                 let selected = next_dir.as_deref() == Some(target.as_path())
                     || anchor.as_deref() == Some(target.as_path())
                     || tab.selection.contains(&target);
@@ -1224,7 +1253,7 @@ impl Folio {
         // A focused file gets the preview as the last column, filling the free
         // space (Strata-style) — the side inspector steps aside in this view.
         let p = prefs();
-        if p.preview && tab.remote.is_none() {
+        if p.preview && !self.inspector_closed && tab.remote.is_none() {
             if let Some(file) = anchor.as_ref().filter(|a| !a.is_dir()) {
                 cols.push(
                     div()
@@ -1286,7 +1315,7 @@ impl Folio {
         for entry in tab.entries.iter().take(400) {
             let name = entry.name.clone();
             let is_dir = entry.is_dir;
-            let target = pane_dir.join(&name);
+            let target = entry.path(&pane_dir);
             let cloud = self.cloud_state(&target, is_dir);
             let selected = tab.selection.contains(&target);
             let nav_t = target.clone();

@@ -574,6 +574,7 @@ pub(crate) fn parse_sftp_ls(out: &str) -> Vec<Entry> {
             modified: None,
             created: None,
             loaded: true,
+            target: None,
         });
     }
     sort_default(&mut entries);

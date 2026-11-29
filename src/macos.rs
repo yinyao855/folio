@@ -23,6 +23,34 @@ use crate::model::{CloudKind, CloudSync, FILE_KEY, FOLDER_KEY, SF_DATALESS};
 use crate::search::KindClass;
 use crate::theme::{decode_image_file, pack_icon_path, theme};
 
+#[cfg(not(test))]
+const SHARED_FILE_LIST: &str = "Library/Application Support/com.apple.sharedfilelist";
+static FULL_DISK_ACCESS: OnceLock<AtomicBool> = OnceLock::new();
+
+#[cfg(test)]
+fn probe_full_disk_access() -> bool {
+    true
+}
+
+#[cfg(not(test))]
+fn probe_full_disk_access() -> bool {
+    fs::read_dir(home_dir().join(SHARED_FILE_LIST)).is_ok()
+}
+
+pub(crate) fn has_full_disk_access() -> bool {
+    FULL_DISK_ACCESS.get_or_init(|| AtomicBool::new(probe_full_disk_access())).load(Ordering::Relaxed)
+}
+
+pub(crate) fn refresh_full_disk_access() -> bool {
+    let granted = probe_full_disk_access();
+    FULL_DISK_ACCESS.get_or_init(|| AtomicBool::new(granted)).store(granted, Ordering::Relaxed);
+    granted
+}
+
+pub(crate) fn open_full_disk_access_settings(cx: &mut gpui::App) {
+    cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
+}
+
 /// Eject (or, for network shares, unmount) the volume mounted at `path`.
 /// Returns an error message on failure (e.g. "in use by …").
 pub(crate) fn eject_mount(path: &Path) -> Result<(), String> {
@@ -411,6 +439,73 @@ pub(crate) fn cloud_provider_name(path: &Path) -> String {
     }
 }
 
+pub(crate) fn icloud_drive_root() -> PathBuf {
+    home_dir().join("Library/Mobile Documents/com~apple~CloudDocs")
+}
+
+pub(crate) fn is_icloud_drive_root(dir: &Path) -> bool {
+    let root = icloud_drive_root();
+    dir == root || fs::canonicalize(dir).is_ok_and(|resolved| {
+        resolved == root || (has_full_disk_access() && fs::canonicalize(root).is_ok_and(|r| resolved == r))
+    })
+}
+
+pub(crate) fn icloud_container_for_docs(path: &Path) -> Option<PathBuf> {
+    let container = path.parent()?;
+    (path.ends_with("Documents") && container.parent()?.ends_with("Mobile Documents")
+        && !container.ends_with("com~apple~CloudDocs")).then(|| container.to_owned())
+}
+
+pub(crate) fn localized_display_name(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    Some(objc2::rc::autoreleasepool(|_| {
+        let manager = objc2_foundation::NSFileManager::defaultManager();
+        manager.displayNameAtPath(&NSString::from_str(path)).to_string()
+    }))
+}
+
+pub(crate) fn icloud_container_display_name(container: &Path) -> Option<String> {
+    if let Some(name) = localized_display_name(container).filter(|n| !n.is_empty() && !n.contains('~')) {
+        return Some(name);
+    }
+    let raw = container.file_name()?.to_str()?;
+    if raw.starts_with("com~apple~") {
+        return None;
+    }
+    raw.rsplit('~').find(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub(crate) fn icloud_app_containers_in(mobile_docs_dir: &Path, with_metadata: bool) -> Vec<crate::model::Entry> {
+    use std::os::macos::fs::MetadataExt;
+
+    let Ok(children) = fs::read_dir(mobile_docs_dir) else { return Vec::new() };
+    children.flatten().filter_map(|child| {
+        let raw = child.file_name();
+        if raw.as_encoded_bytes().starts_with(b".") || raw == "com~apple~CloudDocs" {
+            return None;
+        }
+        let visible_dir = |md: &fs::Metadata| md.is_dir() && md.st_flags() & libc::UF_HIDDEN == 0;
+        if !visible_dir(&child.metadata().ok()?) {
+            return None;
+        }
+        let container = child.path();
+        let docs = container.join("Documents");
+        let metadata = fs::metadata(&docs).ok()?;
+        if !visible_dir(&metadata) {
+            return None;
+        }
+        Some(crate::model::Entry {
+            name: icloud_container_display_name(&container)?,
+            is_dir: true,
+            size: 0,
+            modified: with_metadata.then(|| metadata.modified().ok()).flatten(),
+            created: with_metadata.then(|| metadata.created().ok()).flatten(),
+            loaded: with_metadata,
+            target: Some(docs),
+        })
+    }).collect()
+}
+
 /// Which cloud store `path` lives in, or `None` if it isn't under one. iCloud
 /// Drive is `~/Library/Mobile Documents`; third-party File Provider stores live
 /// under `~/Library/CloudStorage`.
@@ -423,6 +518,85 @@ pub(crate) fn cloud_kind(path: &Path) -> Option<CloudKind> {
         return Some(CloudKind::Provider);
     }
     None
+}
+
+/// A File Provider can return an empty POSIX directory until a coordinated
+/// reader asks for its children. Keep the caller's wait bounded even if the
+/// provider stops responding inside the synchronous Foundation callback.
+#[cfg(not(test))]
+pub(crate) fn enumerate_cloud_dir_coordinated(dir: &Path) -> std::io::Result<Vec<OsString>> {
+    use std::io::{Error, ErrorKind};
+    use std::ptr::NonNull;
+    use objc2_foundation::{NSError, NSFileCoordinator, NSFileManager};
+
+    fn io_error(error: &NSError) -> Error {
+        let domain = error.domain().to_string();
+        if domain == "NSPOSIXErrorDomain" {
+            return Error::from_raw_os_error(error.code() as i32);
+        }
+        let kind = if domain == "NSCocoaErrorDomain" && error.code() == objc2_foundation::NSFileReadNoPermissionError {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::Other
+        };
+        Error::new(kind, error.localizedDescription().to_string())
+    }
+
+    fn children(url: &NSURL) -> std::io::Result<Vec<OsString>> {
+        use objc2::rc::Retained;
+        use objc2_foundation::{NSArray, NSDirectoryEnumerationOptions};
+
+        let manager = NSFileManager::defaultManager();
+        let urls: Result<Retained<NSArray<NSURL>>, Retained<NSError>> = unsafe {
+            objc2::msg_send![&*manager, contentsOfDirectoryAtURL: url,
+                includingPropertiesForKeys: None::<&NSArray<NSString>>,
+                options: NSDirectoryEnumerationOptions::empty(), error: _]
+        };
+        Ok(urls.map_err(|e| io_error(&e))?.iter().filter_map(|url| {
+            Some(url.to_file_path()?.file_name()?.to_owned())
+        }).collect())
+    }
+
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    let dir = dir.to_owned();
+    std::thread::spawn(move || objc2::rc::autoreleasepool(|_| {
+        let read = || {
+            let url = NSURL::from_directory_path(&dir).ok_or(ErrorKind::InvalidInput)?;
+            let coordinator = NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
+            let result = RefCell::new(Err(ErrorKind::Other.into()));
+            let accessor = block2::StackBlock::new(|url: NonNull<NSURL>| {
+                *result.borrow_mut() = children(unsafe { url.as_ref() });
+            });
+            let mut error: Option<objc2::rc::Retained<NSError>> = None;
+            // Foundation calls the non-escaping accessor synchronously with
+            // the coordinated URL, which can differ from the requested URL.
+            unsafe {
+                let _: () = objc2::msg_send![&*coordinator, coordinateReadingItemAtURL: &*url,
+                    options: objc2_foundation::NSFileCoordinatorReadingOptions::empty(),
+                    error: Some(&mut error), byAccessor: &*accessor];
+            }
+            match error {
+                None => result.into_inner(),
+                // If the coordination service itself is unavailable, the
+                // provider can still supply children directly to NSFileManager.
+                Some(error) => match children(&url) {
+                    Ok(names) if !names.is_empty() => Ok(names),
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(e),
+                    _ => Err(io_error(&error)),
+                },
+            }
+        };
+        let _ = send.send(read());
+    }));
+    recv.recv_timeout(Duration::from_secs(8)).map_err(|e| match e {
+        std::sync::mpsc::RecvTimeoutError::Timeout => Error::from(ErrorKind::TimedOut),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => Error::from(ErrorKind::BrokenPipe),
+    })?
+}
+
+#[cfg(test)]
+pub(crate) fn enumerate_cloud_dir_coordinated(dir: &Path) -> std::io::Result<Vec<OsString>> {
+    fs::read_dir(dir)?.map(|e| e.map(|child| child.file_name())).collect()
 }
 
 /// Whether `path` is an online-only cloud placeholder (kernel `SF_DATALESS`).
@@ -612,12 +786,9 @@ pub(crate) fn cloud_badged_icon(icon: AnyElement, cloud: CloudSync, badge: f32) 
 
 /// Like [`icon_element`] but at an explicit pixel size (for the icon/gallery views).
 pub(crate) fn icon_element_sized(path: &Path, is_dir: bool, size: f32) -> AnyElement {
-    // Cache-only lookup — never build on the render thread. Directories use the
-    // shared generic folder icon (built synchronously at startup, so no emoji
-    // placeholder). Files use their type-specific icon once the background
-    // pre-warm has it, otherwise the shared generic file icon.
+    // Cache-only lookup. Use the generic icon until the app folder or file type is warm.
     let handle = if is_dir {
-        lookup_cached(FOLDER_KEY)
+        lookup_dir_icon(path).or_else(|| lookup_cached(FOLDER_KEY))
     } else {
         lookup_icon(path).or_else(|| lookup_cached(FILE_KEY))
     };
@@ -655,6 +826,22 @@ pub(crate) fn icon_key(path: &Path) -> Option<String> {
 /// Read a previously-built icon from the cache by its key. Never builds.
 fn lookup_cached(key: &str) -> Option<Arc<RenderImage>> {
     ICON_CACHE.with(|cache| cache.borrow().get(key).cloned().flatten())
+}
+
+pub(crate) fn dir_icon_key(path: &Path) -> String {
+    format!("\0dir:{}", path.display())
+}
+
+pub(crate) fn lookup_dir_icon(path: &Path) -> Option<Arc<RenderImage>> {
+    lookup_cached(&dir_icon_key(path))
+}
+
+pub(crate) fn has_dir_icon_cached(path: &Path) -> bool {
+    ICON_CACHE.with(|cache| cache.borrow().contains_key(&dir_icon_key(path)))
+}
+
+pub(crate) fn store_dir_icon(path: &Path, icon: Option<Arc<RenderImage>>) {
+    ICON_CACHE.with(|cache| cache.borrow_mut().insert(dir_icon_key(path), icon));
 }
 
 pub(crate) fn app_icon_key(app: &Path) -> String {
@@ -748,22 +935,231 @@ pub(crate) fn fav_key(slug: &str) -> String {
     format!("fav:{slug}")
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct SidebarFavorite {
+    pub(crate) slug: Option<&'static str>,
+    pub(crate) label: String,
+    pub(crate) icon_key: String,
+    pub(crate) path: PathBuf,
+}
+
+fn fav_custom_key(path: &Path) -> String {
+    format!("fav-path:{}", path.display())
+}
+
+fn sidebar_favorite(path: PathBuf) -> SidebarFavorite {
+    let slug = SIDEBAR_FAVORITES.iter().copied().chain(["home"]).find(|s| fav_path(s) == path);
+    SidebarFavorite {
+        slug,
+        icon_key: slug.map(fav_key).unwrap_or_else(|| fav_custom_key(&path)),
+        label: crate::model::path_label(&path),
+        path,
+    }
+}
+
+pub(crate) fn is_finder_virtual_favorite(path: &Path) -> bool {
+    path.starts_with("/System/Library/CoreServices/Finder.app")
+        || path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("cannedsearch") || ext.eq_ignore_ascii_case("savedsearch")
+        })
+}
+
+pub(crate) fn parse_sfl_favorites_bytes(data: &[u8]) -> Option<Vec<SidebarFavorite>> {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSDataBase64DecodingOptions, NSPropertyListFormat, NSPropertyListSerialization,
+                           NSURLBookmarkResolutionOptions, NSXMLNode};
+    use crate::xml::{document, nodes, value};
+
+    type Node = Retained<NSXMLNode>;
+    fn field(node: &NSXMLNode, key: &str) -> Option<Node> {
+        nodes(node, &format!("key[.='{key}']/following-sibling::*[1]")).pop()
+    }
+    // XML serialization turns opaque CFKeyedArchiverUIDs into CF$UID dictionaries.
+    // Only look up bare integers in reference positions (visibility is a scalar).
+    fn resolve(node: Node, objects: &[Node], integer_ref: bool) -> Option<Node> {
+        let index: usize = if let Some(uid) = field(&node, "CF$UID") {
+            value(&uid).parse().ok()?
+        } else if integer_ref && node.name()?.to_string() == "integer" {
+            value(&node).parse().ok()?
+        } else {
+            return Some(node);
+        };
+        objects.get(index).cloned()
+    }
+    // NSDictionary is archived as parallel key and value arrays. SFLListItem
+    // versions with directly keyed fields also occur in shared file lists.
+    fn archived_field(node: &NSXMLNode, key: &str, objects: &[Node]) -> Option<Node> {
+        if let Some(value) = field(node, key) { return Some(value); }
+        let keys = field(node, "NS.keys")?;
+        let values = field(node, "NS.objects")?;
+        nodes(&keys, "*").into_iter().zip(nodes(&values, "*")).find_map(|(k, v)| {
+            (value(&*resolve(k, objects, true)?) == key).then_some(v)
+        })
+    }
+
+    let bytes = NSData::with_bytes(data);
+    // Match the Foundation selector's declared object, options, and out types.
+    let plist: Result<Retained<objc2::runtime::AnyObject>, Retained<objc2_foundation::NSError>> = unsafe {
+        objc2::msg_send![objc2::class!(NSPropertyListSerialization), propertyListWithData: &*bytes,
+            options: objc2_foundation::NSPropertyListMutabilityOptions::Immutable,
+            format: std::ptr::null_mut::<NSPropertyListFormat>(), error: _]
+    };
+    let plist = plist.ok()?;
+    let xml = unsafe {
+        NSPropertyListSerialization::dataWithPropertyList_format_options_error(&plist, NSPropertyListFormat::XMLFormat_v1_0, 0)
+    }.ok()?;
+    let doc = document(&xml)?;
+    let archive = nodes(&doc, "/plist/dict").pop()?;
+    let objects = nodes(&*field(&archive, "$objects")?, "*");
+    let top = field(&archive, "$top")?;
+    let root = resolve(field(&top, "root")?, &objects, true)?;
+    let items = resolve(archived_field(&root, "items", &objects)?, &objects, true)?;
+    let array = field(&items, "NS.objects").unwrap_or(items);
+    let mut seen = HashSet::new();
+    let favorites: Vec<_> = nodes(&array, "*").into_iter().filter_map(|node| {
+        let item = resolve(node, &objects, true)?;
+        if let Some(v) = archived_field(&item, "visibility", &objects) {
+            // Bare integer references occur in NS.objects, while directly keyed
+            // integer properties are inline values.
+            let referenced = field(&item, "visibility").is_none();
+            if value(&*resolve(v, &objects, referenced)?).parse::<i64>().ok()? != 0 { return None; }
+        }
+        let bookmark = archived_field(&item, "Bookmark", &objects)
+            .or_else(|| archived_field(&item, "bookmark", &objects))?;
+        let encoded = resolve(bookmark, &objects, true)?;
+        let data = match field(&encoded, "NS.data") {
+            Some(data) => resolve(data, &objects, true)?,
+            None => encoded,
+        };
+        if data.name()?.to_string() != "data" { return None; }
+        let bookmark = NSData::initWithBase64EncodedString_options(
+            NSData::alloc(), &*data.stringValue()?, NSDataBase64DecodingOptions::IgnoreUnknownCharacters,
+        )?;
+        let opts = NSURLBookmarkResolutionOptions::WithoutUI | NSURLBookmarkResolutionOptions::WithoutMounting;
+        let mut stale = objc2::runtime::Bool::NO;
+        let url = unsafe { NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+            &bookmark, opts, None, &mut stale,
+        ) }.ok()?;
+        if !url.isFileURL() { return None; }
+        let path = url.to_file_path()?;
+        (!is_finder_virtual_favorite(&path) && path.is_dir() && seen.insert(path.clone())).then(|| sidebar_favorite(path))
+    }).collect();
+    (!favorites.is_empty()).then_some(favorites)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinderFavoritesStatus {
+    Synced,
+    PermissionDenied,
+    Unavailable,
+}
+
+pub(crate) fn finder_favorites_in(dir: &Path) -> Result<Vec<SidebarFavorite>, FinderFavoritesStatus> {
+    use std::io::ErrorKind;
+    use FinderFavoritesStatus::{PermissionDenied, Unavailable};
+
+    let status = |error: std::io::Error| match error.kind() {
+        ErrorKind::PermissionDenied => PermissionDenied,
+        _ => Unavailable,
+    };
+    let mut newest = None;
+    for entry in fs::read_dir(dir).map_err(status)? {
+        let entry = entry.map_err(status)?;
+        let name = entry.file_name();
+        let version = match name.to_str().and_then(|s| s.strip_prefix("com.apple.LSSharedFileList.FavoriteItems.sfl")) {
+            Some("2") => 2,
+            Some("3") => 3,
+            Some("4") => 4,
+            _ => continue,
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(status(e)),
+        };
+        let candidate = (metadata.modified().map_err(status)?, version, entry.path());
+        if newest.as_ref().is_none_or(|current| candidate > *current) {
+            newest = Some(candidate);
+        }
+    }
+    let (_, _, file) = newest.ok_or(Unavailable)?;
+    let bytes = fs::read(file).map_err(status)?;
+    parse_sfl_favorites_bytes(&bytes).ok_or(Unavailable)
+}
+
+#[cfg(not(test))]
+pub(crate) fn finder_favorites_probe() -> Result<Vec<SidebarFavorite>, FinderFavoritesStatus> {
+    if !has_full_disk_access() {
+        return Err(FinderFavoritesStatus::PermissionDenied);
+    }
+    finder_favorites_in(&home_dir().join(SHARED_FILE_LIST))
+}
+
+#[cfg(test)]
+pub(crate) fn finder_favorites_probe() -> Result<Vec<SidebarFavorite>, FinderFavoritesStatus> {
+    Err(FinderFavoritesStatus::Unavailable)
+}
+
+struct FavoritesScan {
+    at: Instant,
+    favorites: Vec<SidebarFavorite>,
+    status: FinderFavoritesStatus,
+}
+
+impl FavoritesScan {
+    fn probe() -> Self {
+        let (favorites, status) = match objc2::rc::autoreleasepool(|_| finder_favorites_probe()) {
+            Ok(list) => (list, FinderFavoritesStatus::Synced),
+            Err(FinderFavoritesStatus::PermissionDenied) => (Vec::new(), FinderFavoritesStatus::PermissionDenied),
+            Err(status) => (SIDEBAR_FAVORITES.iter().map(|s| sidebar_favorite(fav_path(s))).collect(), status),
+        };
+        Self { at: Instant::now(), favorites, status }
+    }
+}
+
+static FAVORITES_SCAN: OnceLock<Mutex<FavoritesScan>> = OnceLock::new();
+
+pub(crate) fn rescan_favorites_now() {
+    if let Some(cache) = FAVORITES_SCAN.get() {
+        *cache.lock().unwrap() = FavoritesScan::probe();
+    }
+}
+
+pub(crate) fn sidebar_favorites() -> Vec<SidebarFavorite> {
+    static SCANNING: AtomicBool = AtomicBool::new(false);
+    // The first paint sees Finder's order and permission status together.
+    let cache = FAVORITES_SCAN.get_or_init(|| Mutex::new(FavoritesScan::probe()));
+    let snapshot = cache.lock().unwrap();
+    if snapshot.at.elapsed() >= Duration::from_secs(2) && !SCANNING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| {
+            rescan_favorites_now();
+            SCANNING.store(false, Ordering::Release);
+        });
+    }
+    snapshot.favorites.clone()
+}
+
+pub(crate) fn finder_favorites_needs_permission() -> bool {
+    FAVORITES_SCAN.get().is_some_and(|cache| cache.lock().unwrap().status == FinderFavoritesStatus::PermissionDenied)
+}
+
 /// Build the special sidebar icons (Applications, Documents, the Mac, home, …)
 /// synchronously. There are only a handful and each is a few ms, so this is fine
 /// at startup and on icon-pack changes. A pack override (`<slug>.png`) wins;
 /// otherwise we use the real macOS special-folder icon for that path.
 pub(crate) fn ensure_sidebar_icons() {
-    let mut slugs: Vec<&str> = SIDEBAR_FAVORITES.to_vec();
-    slugs.push("home");
-    slugs.push("computer");
-    for slug in slugs {
+    for slug in SIDEBAR_FAVORITES.iter().copied().chain(["home", "computer"]) {
         let key = fav_key(slug);
         if ICON_CACHE.with(|c| c.borrow().contains_key(&key)) {
             continue;
         }
-        let icon = pack_icon_path(&key)
-            .and_then(|p| decode_image_file(&p))
-            .or_else(|| build_macos_icon(&fav_path(slug)));
+        let protected = matches!(slug, "desktop" | "documents" | "downloads" | "pictures" | "music" | "movies");
+        let icon = match pack_icon_path(&key).and_then(|p| decode_image_file(&p)) {
+            Some(icon) => Some(icon),
+            None if protected && !has_full_disk_access() => continue,
+            None => build_macos_icon(&fav_path(slug)),
+        };
         ICON_CACHE.with(|c| {
             c.borrow_mut().insert(key, icon);
         });
@@ -773,7 +1169,28 @@ pub(crate) fn ensure_sidebar_icons() {
 /// Snapshot of the sidebar's cloud + volume scans, refreshed off-thread.
 static SIDEBAR_SCAN: OnceLock<Mutex<Option<SidebarScan>>> = OnceLock::new();
 static SIDEBAR_SCANNING: AtomicBool = AtomicBool::new(false);
-type SidebarScan = (Instant, Vec<(String, PathBuf)>, Vec<(String, PathBuf)>);
+
+#[derive(Clone)]
+struct SidebarScan {
+    at: Instant,
+    cloud: Vec<(String, PathBuf)>,
+    cloud_needs_permission: bool,
+    volumes: Vec<(String, PathBuf)>,
+}
+
+impl SidebarScan {
+    fn probe() -> Self {
+        let (cloud, cloud_needs_permission) = cloud_locations();
+        let volumes = if has_full_disk_access() { mounted_volumes() } else { Vec::new() };
+        Self { at: Instant::now(), cloud, cloud_needs_permission, volumes }
+    }
+}
+
+pub(crate) fn cloud_storage_needs_permission() -> bool {
+    SIDEBAR_SCAN.get().is_some_and(|cache| {
+        cache.lock().unwrap().as_ref().is_some_and(|scan| scan.cloud_needs_permission)
+    })
+}
 
 /// The sidebar's cloud providers + mounted volumes, from a short-lived cache.
 /// `render` calls this every frame; the actual `read_dir`/`stat` walk (which
@@ -785,21 +1202,19 @@ pub(crate) fn sidebar_locations() -> (Vec<(String, PathBuf)>, Vec<(String, PathB
     let cell = SIDEBAR_SCAN.get_or_init(|| Mutex::new(None));
     let cached = cell.lock().unwrap().clone();
     match cached {
-        Some((at, cloud, vols)) => {
-            if at.elapsed() > TTL && !SIDEBAR_SCANNING.swap(true, Ordering::SeqCst) {
+        Some(scan) => {
+            if scan.at.elapsed() > TTL && !SIDEBAR_SCANNING.swap(true, Ordering::SeqCst) {
                 std::thread::spawn(|| {
-                    let fresh = (Instant::now(), cloud_locations(), mounted_volumes());
-                    *SIDEBAR_SCAN.get().unwrap().lock().unwrap() = Some(fresh);
+                    rescan_sidebar_now();
                     SIDEBAR_SCANNING.store(false, Ordering::SeqCst);
                 });
             }
-            (cloud, vols)
+            (scan.cloud, scan.volumes)
         }
         None => {
-            let cloud = cloud_locations();
-            let vols = mounted_volumes();
-            *cell.lock().unwrap() = Some((Instant::now(), cloud.clone(), vols.clone()));
-            (cloud, vols)
+            let scan = SidebarScan::probe();
+            *cell.lock().unwrap() = Some(scan.clone());
+            (scan.cloud, scan.volumes)
         }
     }
 }
@@ -807,44 +1222,61 @@ pub(crate) fn sidebar_locations() -> (Vec<(String, PathBuf)>, Vec<(String, PathB
 /// Rescan cloud locations and volumes and store them for the sidebar. Blocking
 /// (a stale network mount can stall it), so call it off the main thread.
 pub(crate) fn rescan_sidebar_now() {
-    let fresh = (Instant::now(), cloud_locations(), mounted_volumes());
+    let fresh = SidebarScan::probe();
     *SIDEBAR_SCAN.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(fresh);
 }
 
 /// Cloud-storage locations macOS syncs to disk: iCloud Drive plus every
 /// provider under `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive,
-/// Box, …), and a legacy `~/Dropbox` if present. Returns `(label, path)`.
-fn cloud_locations() -> Vec<(String, PathBuf)> {
+/// Box, …), and a legacy `~/Dropbox` if present.
+fn cloud_locations() -> (Vec<(String, PathBuf)>, bool) {
+    if !has_full_disk_access() {
+        return (Vec::new(), true);
+    }
     let home = home_dir();
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    cloud_access_probe(
+        &icloud_drive_root(),
+        &home.join("Library/CloudStorage"),
+        &home.join("Dropbox"),
+    )
+}
 
-    let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
-    if icloud.is_dir() {
-        out.push(("iCloud Drive".to_string(), icloud));
+/// List readable providers and report whether opening a cloud directory was denied.
+pub(crate) fn cloud_access_probe(
+    icloud: &Path,
+    cloud_storage: &Path,
+    legacy_dropbox: &Path,
+) -> (Vec<(String, PathBuf)>, bool) {
+    let mut needs_permission = false;
+    let mut open_dir = |path: &Path| {
+        fs::read_dir(path).inspect_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                needs_permission = true;
+            }
+        }).ok()
+    };
+    let mut locations = Vec::new();
+    if icloud.is_dir() && open_dir(icloud).is_some() {
+        locations.push(("iCloud Drive".to_string(), icloud.to_owned()));
     }
-
-    let cs = home.join("Library/CloudStorage");
-    if let Ok(rd) = fs::read_dir(&cs) {
-        let mut providers: Vec<(String, PathBuf)> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .map(|p| {
-                let raw = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                (pretty_cloud_name(&raw), p)
-            })
-            .collect();
-        providers.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-        out.extend(providers);
+    if let Some(entries) = open_dir(cloud_storage) {
+        let mut providers = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && open_dir(&path).is_some() {
+                providers.push((pretty_cloud_name(&entry.file_name().to_string_lossy()), path));
+            }
+        }
+        providers.sort_by_key(|(label, _)| label.to_lowercase());
+        locations.extend(providers);
     }
-
-    // Legacy Dropbox install (pre-CloudStorage) at ~/Dropbox.
-    let legacy_dropbox = home.join("Dropbox");
-    if legacy_dropbox.is_dir() && !out.iter().any(|(l, _)| l == "Dropbox") {
-        out.push(("Dropbox".to_string(), legacy_dropbox));
+    if !locations.iter().any(|(label, _)| label == "Dropbox")
+        && legacy_dropbox.is_dir()
+        && open_dir(legacy_dropbox).is_some()
+    {
+        locations.push(("Dropbox".to_string(), legacy_dropbox.to_owned()));
     }
-
-    out
+    (locations, needs_permission)
 }
 
 /// Turn a raw CloudStorage folder name ("GoogleDrive-me@x.com", "OneDrive-Personal")
@@ -916,17 +1348,17 @@ fn nobrowse_mounts() -> HashSet<PathBuf> {
 /// providers + mounted volumes). These are dynamic, so their icons are keyed by
 /// the path string and (re)built by [`ensure_dynamic_sidebar_icons`].
 fn dynamic_sidebar_paths() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = cloud_locations().into_iter().map(|(_, p)| p).collect();
-    v.extend(mounted_volumes().into_iter().map(|(_, p)| p));
-    v
+    let (cloud, volumes) = sidebar_locations();
+    cloud.into_iter().chain(volumes).map(|(_, path)| path).collect()
 }
 
 /// Build the real macOS icons for the currently-mounted volumes and synced
 /// cloud folders, keyed by path. Cheap (icon_tiff is a few ms) and main-thread,
 /// so it's safe to call on navigation / startup — never from render.
 pub(crate) fn ensure_dynamic_sidebar_icons() {
-    for p in dynamic_sidebar_paths() {
-        let key = p.to_string_lossy().into_owned();
+    let paths = dynamic_sidebar_paths().into_iter().map(|p| (p.to_string_lossy().into_owned(), p));
+    let favorites = sidebar_favorites().into_iter().filter(|f| f.slug.is_none()).map(|f| (f.icon_key, f.path));
+    for (key, p) in paths.chain(favorites) {
         if ICON_CACHE.with(|c| c.borrow().contains_key(&key)) {
             continue;
         }

@@ -11,8 +11,8 @@ use crate::RECENTS_CAP;
 use crate::config::{home_dir, save_last_dir, write_path_list};
 use crate::fs_listing::{
     AnchorFallback, clear_column_cache, dir_sig, DirSig, fallback_anchor, FAST_LOAD_BUDGET,
-    forget_column_listing, FsBatch, invalidate_path_caches, Listing, read_entries,
-    read_entries_fast, validate_listing_caches, SHOW_HIDDEN,
+    forget_column_listing, FsBatch, invalidate_path_caches, Listing, read_entries_result,
+    read_entries_fast_result, validate_listing_caches, SHOW_HIDDEN,
 };
 use crate::fs_ops::unique_child;
 use crate::keymap::{char_byte, next_word_boundary, prev_word_boundary};
@@ -26,7 +26,7 @@ fn include_revealed_hidden(entries: &mut Vec<Entry>, path: Option<&Path>) {
     let Some(path) = path else { return };
     let Some(name) = path.file_name() else { return };
     let name = name.to_string_lossy();
-    if entries.iter().any(|entry| entry.name == name) {
+    if entries.iter().any(|entry| entry.target.is_none() && entry.name == name) {
         return;
     }
     if let Ok(metadata) = fs::metadata(path) {
@@ -37,6 +37,7 @@ fn include_revealed_hidden(entries: &mut Vec<Entry>, path: Option<&Path>) {
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             loaded: true,
+            target: None,
         });
     }
 }
@@ -87,8 +88,10 @@ impl Folio {
                 // Stamp the signature *before* reading so a change racing the
                 // read bumps it again and the poller catches it next tick.
                 let sig = dir_sig(&d);
-                let mut entries = read_entries_fast(&d);
-                include_revealed_hidden(&mut entries, revealed.as_deref());
+                let mut entries = read_entries_fast_result(&d);
+                if let Ok(rows) = &mut entries {
+                    include_revealed_hidden(rows, revealed.as_deref());
+                }
                 *slot.0.lock().unwrap() = Some((sig, entries));
                 slot.1.notify_all();
             })
@@ -134,8 +137,10 @@ impl Folio {
             // Fill full metadata in the background, then swap it in if still current.
             let d = dir.clone();
             let full = cx.background_spawn(async move {
-                let mut entries = read_entries(&d);
-                include_revealed_hidden(&mut entries, revealed_hidden.as_deref());
+                let mut entries = read_entries_result(&d);
+                if let Ok(rows) = &mut entries {
+                    include_revealed_hidden(rows, revealed_hidden.as_deref());
+                }
                 entries
             }).await;
             let _ = this.update(cx, |this, cx| {
@@ -159,7 +164,7 @@ impl Folio {
 
     /// Swap in a load's cheap (no-stat) listing along with the folder
     /// signature that was taken just before it.
-    fn finish_fast_load(&mut self, pane: usize, sig: Option<DirSig>, entries: Vec<Entry>, cx: &mut Context<Self>) {
+    fn finish_fast_load(&mut self, pane: usize, sig: Option<DirSig>, entries: std::io::Result<Vec<Entry>>, cx: &mut Context<Self>) {
         self.tab_mut(pane).dir_sig = sig;
         self.apply_listing(pane, entries, false, cx);
     }
@@ -167,12 +172,21 @@ impl Folio {
     /// Install a fresh listing of the pane's current folder: re-apply the sort
     /// and filter, keep the selection pointed at things that still exist, and
     /// finish any pending reveal. `full` = the stat pass (sizes/dates known).
-    fn apply_listing(&mut self, pane: usize, mut entries: Vec<Entry>, full: bool, cx: &mut Context<Self>) {
-        let dir = self.tab(pane).current_dir.clone();
-        let same_dir = self.tab(pane).listed.as_deref() == Some(dir.as_path());
+    fn apply_listing(&mut self, pane: usize, result: std::io::Result<Vec<Entry>>, full: bool, cx: &mut Context<Self>) {
+        let Ok(mut entries) = result else {
+            let tab = self.tab_mut(pane);
+            tab.entries.clear();
+            tab.find_results.clear();
+            tab.listed = None;
+            cx.notify();
+            return;
+        };
+        let tab = self.tab(pane);
+        let dir = tab.current_dir.clone();
+        let same_dir = tab.listed.as_deref() == Some(dir.as_path());
         // Previous display order, for the selection fallback.
-        let old: Vec<String> = if same_dir {
-            self.tab(pane).entries.iter().map(|e| e.name.clone()).collect()
+        let old: Vec<PathBuf> = if same_dir && (!tab.selection.is_empty() || tab.anchor.is_some()) {
+            tab.entries.iter().map(|e| e.path(&dir)).collect()
         } else {
             Vec::new()
         };
@@ -183,7 +197,7 @@ impl Folio {
             let known: HashMap<&str, &Entry> =
                 self.tab(pane).entries.iter().filter(|e| e.loaded).map(|e| (e.name.as_str(), e)).collect();
             for e in &mut entries {
-                if let Some(k) = known.get(e.name.as_str()).filter(|k| k.is_dir == e.is_dir) {
+                if let Some(k) = known.get(e.name.as_str()).filter(|k| k.is_dir == e.is_dir && k.target == e.target) {
                     e.size = k.size;
                     e.modified = k.modified;
                     e.created = k.created;
@@ -205,11 +219,8 @@ impl Folio {
         }
         if let Some(paths) = self.tab_mut(pane).pending_select.take() {
             let tab = self.tab_mut(pane);
-            let present: HashSet<&str> = tab.entries.iter().map(|entry| entry.name.as_str()).collect();
-            let paths: Vec<_> = paths.into_iter().filter(|path| {
-                path.parent() == Some(dir.as_path())
-                    && path.file_name().is_some_and(|name| present.contains(name.to_string_lossy().as_ref()))
-            }).collect();
+            let present: HashSet<_> = tab.entries.iter().map(|e| e.path(&dir)).collect();
+            let paths: Vec<_> = paths.into_iter().filter(|p| present.contains(p)).collect();
             let first = paths.first().cloned();
             tab.selection = paths.into_iter().collect();
             tab.anchor = first.clone();
@@ -231,25 +242,29 @@ impl Folio {
     /// gone, and if the anchor vanished move it to the nearest surviving row
     /// above it (see [`fallback_anchor`]). Only this folder's items are
     /// touched — a Column-view selection can live in a deeper folder.
-    fn reselect_after_reload(&mut self, pane: usize, old: &[String], cx: &mut Context<Self>) {
+    fn reselect_after_reload(&mut self, pane: usize, old: &[PathBuf], cx: &mut Context<Self>) {
         let dir = self.tab(pane).current_dir.clone();
         let tab = self.tab_mut(pane);
         if tab.selection.is_empty() && tab.anchor.is_none() {
             return;
         }
-        let present: HashSet<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
-        let here = |p: &Path| p.parent() == Some(dir.as_path());
-        let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        tab.selection.retain(|p| !here(p) || present.contains(name_of(p).as_str()));
+        let present: HashSet<_> = tab.entries.iter().map(|e| e.path(&dir)).collect();
+        // A column selection outside this listing must survive its reload.
+        for path in old {
+            if !present.contains(path) {
+                tab.selection.remove(path);
+            }
+        }
+        tab.selection.retain(|p| p.parent() != Some(&dir) || present.contains(p));
         let fate = match &tab.anchor {
-            Some(a) if here(a) => fallback_anchor(old, &name_of(a), |n| present.contains(n)),
-            _ => AnchorFallback::Keep,
+            Some(anchor) => fallback_anchor(old, anchor, |p| present.contains(p)),
+            None => AnchorFallback::Keep,
         };
         match fate {
             AnchorFallback::Keep => {}
             AnchorFallback::Clear => tab.anchor = None,
             AnchorFallback::Move(i) => {
-                let p = dir.join(&old[i]);
+                let p = old[i].clone();
                 if tab.selection.is_empty() {
                     tab.selection.insert(p.clone());
                 }
@@ -517,7 +532,7 @@ impl Folio {
                     .entries
                     .iter()
                     .find(|e| !e.is_dir)
-                    .map(|e| dir.join(&e.name))
+                    .map(|e| e.path(&dir))
             });
             if let Some(p) = sel {
                 self.tab_mut(pane).anchor = Some(p.clone());

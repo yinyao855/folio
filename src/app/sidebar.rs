@@ -12,7 +12,7 @@ use crate::i18n;
 use crate::config::{home_dir, save_groups, write_path_list, write_string_list};
 use crate::fs_listing::{cached_is_dir, clear_column_cache, read_subdirs};
 use crate::macos::{
-    eject_mount, fav_key, fav_path, icon_element, rescan_sidebar_now, SIDEBAR_FAVORITES,
+    cloud_storage_needs_permission, eject_mount, finder_favorites_needs_permission, sidebar_favorites, icon_element, rescan_sidebar_now,
     sidebar_locations,
 };
 use crate::model::{
@@ -32,6 +32,17 @@ use crate::ui_widgets::{
 };
 use super::Folio;
 
+
+fn sidebar_access_row(id: &'static str, label: &'static str, help: &'static str, collapsed: bool) -> AnyElement {
+    div().id(id).flex().items_center().mx_1().py_1().rounded_md().cursor_pointer().text_xs()
+        .text_color(rgb(theme().text_dim))
+        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+        .when(collapsed, |d| d.justify_center().child(i18n::s().sidebar_access_icon))
+        .when(!collapsed, |d| d.px_2().child(label))
+        .tooltip(tip(help))
+        .on_click(|_, _, cx| crate::macos::open_full_disk_access_settings(cx))
+        .into_any_element()
+}
 
 impl Folio {
 
@@ -1396,7 +1407,7 @@ impl Folio {
         for child in children {
             if self.waterfall_expanded.contains(&child) {
                 self.waterfall_prefetch(child, cx);
-            } else {
+            } else if crate::macos::has_full_disk_access() {
                 // One level ahead: enough to know if it has subfolders.
                 self.ensure_waterfall_children(child, cx);
             }
@@ -1504,14 +1515,12 @@ impl Folio {
             let active = child.as_path() == current;
             let label = path_label(child);
             let indent = 8.0 + depth as f32 * 12.0;
-            // Only folders with subfolders get a triangle. `None` means the
-            // child's listing hasn't loaded yet (prefetch fills it in shortly),
-            // so we show a spacer to avoid a triangle that flips to nothing.
+            // Without speculative reads, let the user expand an unknown folder on demand.
             let has_subdirs = self
                 .waterfall_children
                 .get(child)
                 .map(|v| !v.is_empty())
-                .unwrap_or(false);
+                .unwrap_or_else(|| !crate::macos::has_full_disk_access());
 
             let toggle_target = child.clone();
             let nav_target = child.clone();
@@ -1619,21 +1628,29 @@ impl Folio {
 
         // --- Favorites (Applications, Documents, …) ---
         if self.begin_section(&mut items, "FAVORITES", i18n::s().sidebar_favorites, collapsed, cx) {
-            for slug in SIDEBAR_FAVORITES {
-                let path = fav_path(slug);
-                if !cached_is_dir(&path) {
-                    continue;
+            let favorites = sidebar_favorites();
+            if finder_favorites_needs_permission() {
+                let s = i18n::s();
+                items.push(sidebar_access_row(
+                    "finder-favorites-access", s.finder_favorites_access, s.finder_favorites_access_tip, collapsed,
+                ));
+            } else {
+                for fav in favorites {
+                    let path = fav.path;
+                    if !cached_is_dir(&path) {
+                        continue;
+                    }
+                    push_nav(
+                        &mut items,
+                        cx,
+                        &mut key,
+                        fav.slug.map(|slug| i18n::favorite_display(slug).to_owned()).unwrap_or(fav.label),
+                        fav.icon_key,
+                        path,
+                        current,
+                        collapsed,
+                    );
                 }
-                push_nav(
-                    &mut items,
-                    cx,
-                    &mut key,
-                    i18n::favorite_display(slug).to_owned(),
-                    fav_key(slug),
-                    path,
-                    current,
-                    collapsed,
-                );
             }
         }
 
@@ -1781,10 +1798,20 @@ impl Folio {
 
         // --- Cloud (Dropbox, Google Drive, iCloud, …) ---
         let (cloud, volumes) = sidebar_locations();
-        if !cloud.is_empty() && self.begin_section(&mut items, "CLOUD", i18n::s().sidebar_cloud, collapsed, cx) {
-            for (label, path) in cloud {
-                let icon_key = path.to_string_lossy().into_owned();
-                push_nav(&mut items, cx, &mut key, label, icon_key, path, current, collapsed);
+        let cloud_denied = cloud_storage_needs_permission();
+        if (cloud_denied || !cloud.is_empty())
+            && self.begin_section(&mut items, "CLOUD", i18n::s().sidebar_cloud, collapsed, cx)
+        {
+            if cloud_denied {
+                let s = i18n::s();
+                items.push(sidebar_access_row(
+                    "cloud-storage-access", s.cloud_storage_access, s.cloud_storage_access_tip, collapsed,
+                ));
+            } else {
+                for (label, path) in cloud {
+                    let icon_key = path.to_string_lossy().into_owned();
+                    push_nav(&mut items, cx, &mut key, label, icon_key, path, current, collapsed);
+                }
             }
         }
 

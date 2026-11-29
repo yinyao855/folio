@@ -427,7 +427,7 @@ fn clipboard_cut_state_and_cancel() {
 }
 
 fn entry(name: &str, is_dir: bool, size: u64, modified: Option<SystemTime>) -> Entry {
-    Entry { name: name.into(), is_dir, size, modified, created: None, loaded: true }
+    Entry { name: name.into(), is_dir, size, modified, created: None, loaded: true, target: None }
 }
 
 fn names(entries: &[Entry]) -> Vec<&str> {
@@ -867,18 +867,18 @@ fn lru_evicts_least_recently_used() {
 
 #[test]
 fn anchor_falls_back_to_previous_row() {
-    let old: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
-    let alive = |keep: &'static [&'static str]| move |n: &str| keep.contains(&n);
-    assert_eq!(fallback_anchor(&old, "c", alive(&["a", "b", "c", "d"])), AnchorFallback::Keep);
+    let old: Vec<PathBuf> = ["a", "b", "c", "d"].into_iter().map(PathBuf::from).collect();
+    let alive = |keep: &'static [&'static str]| move |path: &Path| keep.iter().any(|n| path == Path::new(n));
+    assert_eq!(fallback_anchor(&old, Path::new("c"), alive(&["a", "b", "c", "d"])), AnchorFallback::Keep);
     // "c" deleted → the row above it.
-    assert_eq!(fallback_anchor(&old, "c", alive(&["a", "b", "d"])), AnchorFallback::Move(1));
+    assert_eq!(fallback_anchor(&old, Path::new("c"), alive(&["a", "b", "d"])), AnchorFallback::Move(1));
     // "b" and "c" deleted → still walks up past the gap.
-    assert_eq!(fallback_anchor(&old, "c", alive(&["a", "d"])), AnchorFallback::Move(0));
+    assert_eq!(fallback_anchor(&old, Path::new("c"), alive(&["a", "d"])), AnchorFallback::Move(0));
     // Nothing above survives → the next row below.
-    assert_eq!(fallback_anchor(&old, "a", alive(&["c", "d"])), AnchorFallback::Move(2));
-    assert_eq!(fallback_anchor(&old, "b", alive(&[])), AnchorFallback::Clear);
+    assert_eq!(fallback_anchor(&old, Path::new("a"), alive(&["c", "d"])), AnchorFallback::Move(2));
+    assert_eq!(fallback_anchor(&old, Path::new("b"), alive(&[])), AnchorFallback::Clear);
     // An anchor the old listing never had (e.g. just created) is left be.
-    assert_eq!(fallback_anchor(&old, "zz", alive(&["a"])), AnchorFallback::Keep);
+    assert_eq!(fallback_anchor(&old, Path::new("zz"), alive(&["a"])), AnchorFallback::Keep);
 }
 
 #[test]
@@ -1780,4 +1780,219 @@ fn i18n_strings_en_and_zh_cn() {
     set_active_prefs(defaults);
     assert_eq!(i18n::locale(), Locale::En);
     assert_eq!(i18n::s().settings, "Settings");
+}
+
+#[test]
+fn office_docs_use_quicklook_preview() {
+    let dir = scratch("office-previews");
+    // Text-like bytes would take the text preview path if the extension were ignored.
+    for ext in ["docx", "pptx", "RTF"] {
+        let path = dir.join(format!("document.{ext}"));
+        fs::write(&path, b"document contents").unwrap();
+        assert!(matches!(build_preview_content(&path, false), PreviewContent::Image(_) | PreviewContent::Nothing), "{ext}");
+    }
+    let package = dir.join("document.pages");
+    fs::create_dir(&package).unwrap();
+    assert!(matches!(build_preview_content(&package, false), PreviewContent::Image(_) | PreviewContent::Nothing));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn drop_move_filter_excludes_same_dir_and_descendant() {
+    use crate::app::file_ops::filter_drop_move_sources;
+    let dir = scratch("drop-filter");
+    let dest = dir.join("parent/child");
+    fs::create_dir_all(&dest).unwrap();
+    let file = dir.join("file");
+    fs::write(&file, "move").unwrap();
+    assert_eq!(filter_drop_move_sources(&dest, vec![
+        dest.join("already-here"), dest.clone(), dir.join("parent"), file.clone(),
+    ]), [file.clone()]);
+    assert!(filter_drop_move_sources(&file, vec![dir.clone()]).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn finder_virtual_favorites_are_filtered() {
+    use crate::macos::is_finder_virtual_favorite;
+    for path in [
+        "/System/Library/CoreServices/Finder.app/Contents/Resources/MyLibraries/myDocuments.cannedSearch",
+        "/System/Library/CoreServices/Finder.app/Contents/Resources",
+        "/tmp/foo.CannedSearch",
+        "/tmp/foo.savedSearch",
+    ] {
+        assert!(is_finder_virtual_favorite(Path::new(path)), "{path}");
+    }
+    for path in ["/tmp/Documents", "/tmp/foo.savedSearch/ordinary", "/System/Library/CoreServices/Finder.app-copy"] {
+        assert!(!is_finder_virtual_favorite(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
+fn icloud_app_containers_merges_sibling_documents_dirs() {
+    use crate::fs_listing::merge_icloud_app_containers;
+    use crate::macos::{icloud_app_containers_in, icloud_container_for_docs, icloud_drive_root};
+
+    let temp = scratch("icloud-app-containers");
+    let mobile = temp.join("Mobile Documents");
+    let cloud_docs = mobile.join("com~apple~CloudDocs");
+    let docs = mobile.join("iCloud~md~obsidian/Documents");
+    for path in [&docs, &cloud_docs.join("Documents"), &mobile.join(".private/Documents"),
+                 &mobile.join("com~apple~private/Documents"), &mobile.join("iCloud~empty")] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for hidden in [mobile.join("hidden-wrapper"), mobile.join("hidden-docs/Documents")] {
+        fs::create_dir_all(hidden.join("Documents")).unwrap();
+        assert!(std::process::Command::new("/usr/bin/chflags").arg("hidden").arg(hidden).status().unwrap().success());
+    }
+    fs::write(mobile.join("file"), b"").unwrap();
+    for with_metadata in [false, true] {
+        let containers = icloud_app_containers_in(&mobile, with_metadata);
+        assert_eq!(containers.len(), 1);
+        let app = &containers[0];
+        assert_eq!(app.name, "obsidian");
+        assert!(app.is_dir);
+        assert_eq!(app.target.as_deref(), Some(docs.as_path()));
+        assert_eq!(app.path(&cloud_docs), docs);
+        assert_eq!(app.loaded, with_metadata);
+        assert_eq!(app.modified.is_some(), with_metadata);
+
+        let normal = entry("notes", true, 0, None);
+        assert_eq!(normal.path(&cloud_docs), cloud_docs.join("notes"));
+        let mut listing = vec![normal];
+        merge_icloud_app_containers(&cloud_docs, &mut listing, containers.clone());
+        assert_eq!(listing.len(), 2);
+        listing[1].name = "Other label".into();
+        merge_icloud_app_containers(&cloud_docs, &mut listing, containers.clone());
+        assert_eq!(listing.len(), 2, "duplicate target");
+        let mut listing = vec![entry("OBSIDIAN", true, 0, None)];
+        merge_icloud_app_containers(&cloud_docs, &mut listing, containers.clone());
+        assert_eq!(listing.len(), 1, "duplicate display name");
+    }
+    assert_eq!(path_label(&docs), "obsidian");
+    assert_eq!(Tab::new(docs).parent_dir(), Some(icloud_drive_root()));
+    assert_eq!(icloud_container_for_docs(&cloud_docs.join("Documents")), None);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn icloud_path_label_is_friendly() {
+    assert_eq!(path_label(Path::new("/test/Library/Mobile Documents/com~apple~CloudDocs")), "iCloud Drive");
+    assert_eq!(path_label(Path::new("/test/com~apple~CloudDocs/Folder")), "Folder");
+}
+
+#[test]
+fn directory_listing_preserves_read_errors() {
+    let dir = scratch("listing-errors");
+    let missing = dir.join("missing");
+    for read in [crate::fs_listing::read_entries_result, crate::fs_listing::read_entries_fast_result] {
+        assert!(read(&dir).unwrap().is_empty());
+        assert_eq!(read(&missing).err().unwrap().kind(), std::io::ErrorKind::NotFound);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn finder_archive_resolves_visible_directory_bookmarks_in_order() {
+    use objc2_foundation::{NSDataBase64EncodingOptions, NSURL, NSURLBookmarkCreationOptions};
+    use crate::macos::{finder_favorites_in, FinderFavoritesStatus};
+    assert!(crate::macos::parse_sfl_favorites_bytes(b"invalid").is_none());
+    let dir = scratch("finder-pins").canonicalize().unwrap();
+    let bookmark = |p: &Path| NSURL::from_file_path(p).unwrap()
+        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+            NSURLBookmarkCreationOptions::empty(), None, None,
+        ).unwrap().base64EncodedStringWithOptions(NSDataBase64EncodingOptions::empty()).to_string();
+    let custom = dir.join("自定义收藏");
+    let hidden = dir.join("hidden");
+    fs::create_dir(&custom).unwrap();
+    fs::create_dir(&hidden).unwrap();
+    let uid = |n| format!("<dict><key>CF$UID</key><integer>{n}</integer></dict>");
+    let xml = format!(r#"<plist version="1.0"><dict><key>$objects</key><array>
+        <string>$null</string>
+        <dict><key>NS.keys</key><array>{}</array><key>NS.objects</key><array>{}</array></dict>
+        <string>items</string>
+        <dict><key>NS.objects</key><array>{}{}{}{}</array></dict>
+        <dict><key>Bookmark</key><data>{}</data></dict>
+        <dict><key>Bookmark</key><data>{}</data><key>visibility</key><integer>1</integer></dict>
+        <dict><key>NS.keys</key><array>{}</array><key>NS.objects</key><array>{}</array></dict>
+        <string>bookmark</string><dict><key>NS.data</key>{}</dict><data>{}</data>
+        </array><key>$top</key><dict><key>root</key>{}</dict></dict></plist>"#,
+        uid(2), uid(3), uid(6), uid(5), uid(4), uid(4),
+        bookmark(Path::new("/Applications")), bookmark(&hidden), uid(7), uid(8), uid(9), bookmark(&custom), uid(1));
+    let archive = |version| dir.join(format!("com.apple.LSSharedFileList.FavoriteItems.sfl{version}"));
+    assert!(matches!(finder_favorites_in(&dir), Err(FinderFavoritesStatus::Unavailable)));
+    let path = archive(3);
+    fs::write(&path, xml).unwrap();
+    assert!(Command::new("/usr/bin/plutil").args(["-convert", "binary1"]).arg(&path).status().unwrap().success());
+    // The newest mtime wins, with the higher version breaking a tie.
+    fs::write(archive(2), b"invalid").unwrap();
+    fs::write(archive(4), b"invalid").unwrap();
+    let stamp = SystemTime::now() - Duration::from_secs(10);
+    for (path, time) in [(archive(2), stamp), (path, stamp), (archive(4), stamp - Duration::from_secs(5))] {
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+    let favorites = finder_favorites_in(&dir).expect("read the newest Finder favorites");
+    assert_eq!(favorites.len(), 2);
+    assert_eq!(favorites[0].path, custom);
+    assert_eq!(favorites[0].slug, None);
+    assert_eq!(favorites[0].label, "自定义收藏");
+    assert_eq!(favorites[1].slug, Some("applications"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cloud_access_probe_detects_permission_denied() {
+    use crate::macos::cloud_access_probe;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("cloud-access");
+    let icloud = dir.join("iCloud");
+    let storage = dir.join("CloudStorage");
+    let legacy = dir.join("Dropbox");
+    let drive = storage.join("GoogleDrive-account");
+    let onedrive = storage.join("OneDrive-Personal");
+    let probe = || cloud_access_probe(&icloud, &storage, &legacy);
+    assert_eq!(probe(), (Vec::new(), false));
+
+    for path in [&icloud, &drive, &onedrive, &legacy] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(storage.join("file"), b"").unwrap();
+    let expected = vec![
+        ("iCloud Drive".to_owned(), icloud.clone()),
+        ("Google Drive".to_owned(), drive.clone()),
+        ("OneDrive".to_owned(), onedrive.clone()),
+        ("Dropbox".to_owned(), legacy.clone()),
+    ];
+    assert_eq!(probe(), (expected.clone(), false));
+
+    for denied in [&icloud, &storage, &drive, &legacy] {
+        let original = fs::metadata(denied).unwrap().permissions();
+        fs::set_permissions(denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = probe();
+        fs::set_permissions(denied, original).unwrap();
+        let readable = expected.iter().filter(|(_, path)| !path.starts_with(denied)).cloned().collect();
+        assert_eq!(result, (readable, true), "{}", denied.display());
+    }
+    assert_eq!(probe(), (expected, false));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn finder_favorites_distinguishes_denied_directory_and_file() {
+    use crate::macos::{finder_favorites_in, FinderFavoritesStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("finder-favorites-permissions");
+    let file = dir.join("com.apple.LSSharedFileList.FavoriteItems.sfl4");
+    fs::write(&file, b"invalid").unwrap();
+    for path in [&file, &dir] {
+        let original = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        let result = finder_favorites_in(&dir);
+        fs::set_permissions(path, original).unwrap();
+        assert!(matches!(result, Err(FinderFavoritesStatus::PermissionDenied)), "{}", path.display());
+    }
+    assert!(matches!(finder_favorites_in(&dir), Err(FinderFavoritesStatus::Unavailable)));
+    fs::remove_dir_all(dir).unwrap();
 }

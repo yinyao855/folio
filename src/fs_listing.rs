@@ -187,35 +187,40 @@ fn info_cache_forget(path: &Path) {
 /// bounded) caches rather than the listing, so a 100k-entry folder costs no
 /// more than an empty one when nothing in it is cached.
 pub(crate) fn validate_listing_caches(dir: &Path, entries: &[Entry]) {
-    let in_dir = |p: &Path| p.parent() == Some(dir);
-    let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
-    let stale_sizes: Vec<(PathBuf, String, Option<SystemTime>)> = folder_sizes()
-        .map
-        .iter()
-        .filter(|(p, _)| in_dir(p))
-        .filter_map(|(p, ((m, _), _))| Some((p.clone(), name_of(p)?, *m)))
-        .collect();
-    let stale_info: Vec<(PathBuf, String, Option<Fingerprint>)> = INFO_META.with(|m| {
-        m.borrow()
-            .map
-            .iter()
-            .filter(|(p, _)| in_dir(p))
-            .filter_map(|(p, (fp, _))| Some((p.clone(), name_of(p)?, *fp)))
-            .collect()
+    // A container's Documents directory can be listed under the Drive root
+    // (or a symlink to it), outside its physical parent.
+    let mobile_docs = std::cell::LazyCell::new(|| {
+        if dir == crate::macos::icloud_drive_root() {
+            dir.parent()
+        } else {
+            entries.iter().find_map(|e| e.target.as_deref())?.parent()?.parent()
+        }
     });
-    if stale_sizes.is_empty() && stale_info.is_empty() {
+    let in_listing = |p: &Path| {
+        p.parent() == Some(dir) || crate::macos::icloud_container_for_docs(p)
+            .is_some_and(|container| container.parent() == *mobile_docs)
+    };
+    let cached_sizes: Vec<_> = folder_sizes().map.iter()
+        .filter(|(p, _)| in_listing(p))
+        .map(|(p, ((mtime, _), _))| (p.clone(), *mtime))
+        .collect();
+    let cached_info: Vec<_> = INFO_META.with(|m| m.borrow().map.iter()
+        .filter(|(p, _)| in_listing(p))
+        .map(|(p, (fp, _))| (p.clone(), *fp))
+        .collect());
+    if cached_sizes.is_empty() && cached_info.is_empty() {
         return;
     }
-    let by_name: HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    let by_path: HashMap<_, _> = entries.iter().map(|entry| (entry.path(dir), entry)).collect();
     let mut sizes = folder_sizes();
-    for (p, name, mtime) in stale_sizes {
-        if by_name.get(name.as_str()).map(|e| e.modified) != Some(mtime) {
+    for (p, mtime) in cached_sizes {
+        if by_path.get(&p).map(|e| e.modified) != Some(mtime) {
             sizes.remove(&p);
         }
     }
     drop(sizes);
-    for (p, name, fp) in stale_info {
-        if by_name.get(name.as_str()).map(|e| e.fingerprint()) != fp {
+    for (p, fp) in cached_info {
+        if by_path.get(&p).map(|e| e.fingerprint()) != fp {
             info_cache_forget(&p);
         }
     }
@@ -298,7 +303,7 @@ pub(crate) fn cached_is_dir(path: &Path) -> bool {
 }
 
 /// A cheap listing plus the folder signature taken just before it was read.
-pub(crate) type Listing = (Option<DirSig>, Vec<Entry>);
+pub(crate) type Listing = (Option<DirSig>, std::io::Result<Vec<Entry>>);
 
 /// How long navigating to a folder waits on the UI thread for its cheap
 /// listing before painting an empty list and letting it arrive async. Local
@@ -326,10 +331,71 @@ fn listed_name(name: &std::ffi::OsStr) -> bool {
 }
 
 pub(crate) fn read_entries(dir: &Path) -> Vec<Entry> {
-    let names: Vec<OsString> = match fs::read_dir(dir) {
-        Ok(rd) => rd.flatten().map(|e| e.file_name()).filter(|n| listed_name(n)).take(LISTING_CAP).collect(),
-        Err(_) => Vec::new(),
+    read_entries_result(dir).unwrap_or_default()
+}
+
+/// Only consult File Provider when the underlying directory really had no
+/// children (a directory containing only hidden names is already enumerated).
+fn directory_items<T>(dir: &Path, local: impl Fn(fs::DirEntry) -> T,
+                      coordinated: impl Fn(OsString) -> T) -> std::io::Result<Vec<T>> {
+    let read = (|| {
+        let mut children = fs::read_dir(dir)?;
+        let Some(first) = children.next() else { return Ok(None) };
+        let mut items = Vec::new();
+        for child in std::iter::once(first).chain(children) {
+            let child = child?;
+            if listed_name(&child.file_name()) {
+                items.push(local(child));
+                if items.len() == LISTING_CAP { break; }
+            }
+        }
+        Ok(Some(items))
+    })();
+    let error = match read {
+        Ok(Some(items)) => return Ok(items),
+        Ok(None) => None,
+        Err(error) => Some(error),
     };
+    if crate::macos::cloud_kind(dir).is_none() {
+        return error.map_or_else(|| Ok(Vec::new()), Err);
+    }
+    match crate::macos::enumerate_cloud_dir_coordinated(dir) {
+        Ok(names) if names.is_empty() => error.map_or_else(|| Ok(Vec::new()), Err),
+        Ok(names) => Ok(names.into_iter().filter(|n| listed_name(n)).take(LISTING_CAP).map(coordinated).collect()),
+        Err(provider) => Err(match error {
+            Some(local) if provider.kind() != std::io::ErrorKind::PermissionDenied => local,
+            _ => provider,
+        }),
+    }
+}
+
+pub(crate) fn append_icloud_app_containers(dir: &Path, entries: &mut Vec<Entry>, with_metadata: bool) {
+    if crate::macos::is_icloud_drive_root(dir) {
+        let root = crate::macos::icloud_drive_root();
+        let parent = root.parent().expect("iCloud Drive has a Mobile Documents parent");
+        merge_icloud_app_containers(dir, entries, crate::macos::icloud_app_containers_in(parent, with_metadata));
+    }
+}
+
+pub(crate) fn merge_icloud_app_containers(dir: &Path, entries: &mut Vec<Entry>, mut containers: Vec<Entry>) {
+    if containers.is_empty() {
+        return;
+    }
+    // A stable winner when two apps publish the same display name.
+    containers.sort_by(|a, b| a.target.cmp(&b.target));
+    let mut paths: HashSet<_> = entries.iter().map(|e| e.path(dir)).collect();
+    let mut names: HashSet<_> = entries.iter().map(|e| e.name.to_lowercase()).collect();
+    for entry in containers {
+        let name = entry.name.to_lowercase();
+        if !names.contains(&name) && paths.insert(entry.path(dir)) {
+            names.insert(name);
+            entries.push(entry);
+        }
+    }
+}
+
+pub(crate) fn read_entries_result(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let names = directory_items(dir, |child| child.file_name(), |name| name)?;
     let mut entries: Vec<Entry> = names
         .par_iter()
         .with_min_len(64)
@@ -343,39 +409,33 @@ pub(crate) fn read_entries(dir: &Path) -> Vec<Entry> {
                 modified: md.as_ref().and_then(|m| m.modified().ok()),
                 created: md.as_ref().and_then(|m| m.created().ok()),
                 loaded: true,
+                target: None,
             }
         })
         .collect();
+    append_icloud_app_containers(dir, &mut entries, true);
     sort_default(&mut entries);
-    entries
+    Ok(entries)
 }
 
 /// Read a directory's entries cheaply — names + folder/file from the readdir
 /// `d_type`, with **no** per-file `stat` (only symlinks are resolved). This is
 /// near-instant even for very large folders; size/dates fill in later.
 pub(crate) fn read_entries_fast(dir: &Path) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(dir) {
-        for entry in read_dir.flatten().filter(|e| listed_name(&e.file_name())).take(LISTING_CAP) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = match entry.file_type() {
-                Ok(t) if t.is_dir() => true,
-                // Resolving a symlink needs a stat, but symlinks are rare.
-                Ok(t) if t.is_symlink() => entry.path().is_dir(),
-                _ => false,
-            };
-            entries.push(Entry {
-                name,
-                is_dir,
-                size: 0,
-                modified: None,
-                created: None,
-                loaded: false,
-            });
-        }
-    }
+    read_entries_fast_result(dir).unwrap_or_default()
+}
+
+pub(crate) fn read_entries_fast_result(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut entries = directory_items(dir, |child| {
+        let is_dir = child.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && child.path().is_dir()));
+        Entry::unloaded(child.file_name().to_string_lossy().into_owned(), is_dir)
+    }, |name| {
+        let is_dir = dir.join(&name).is_dir();
+        Entry::unloaded(name.to_string_lossy().into_owned(), is_dir)
+    })?;
+    append_icloud_app_containers(dir, &mut entries, false);
     sort_default(&mut entries);
-    entries
+    Ok(entries)
 }
 
 /// Finder-style "natural" comparison of two already case-folded names: runs of
@@ -496,8 +556,11 @@ pub(crate) fn column_entries(dir: &Path, cx: &Context<Folio>) -> Vec<Entry> {
             }
             COL_PENDING.with(|p| p.borrow_mut().remove(&dir));
             let stale = COL_REDIRTY.with(|r| r.borrow_mut().remove(&dir));
-            store_column_listing(dir, v, stale);
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |_, cx| {
+                Folio::prewarm_container_icons(&v, cx);
+                store_column_listing(dir, v, stale);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -808,7 +871,7 @@ pub(crate) enum AnchorFallback {
 /// new one. A vanished anchor falls back to the nearest surviving row *before*
 /// it — so deleting with the keyboard walks up the list — else the nearest one
 /// after it.
-pub(crate) fn fallback_anchor(old: &[String], anchor: &str, exists: impl Fn(&str) -> bool) -> AnchorFallback {
+pub(crate) fn fallback_anchor(old: &[PathBuf], anchor: &Path, exists: impl Fn(&Path) -> bool) -> AnchorFallback {
     if exists(anchor) {
         return AnchorFallback::Keep;
     }

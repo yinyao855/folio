@@ -24,6 +24,7 @@ mod sftp;
 mod templates;
 mod theme;
 mod ui_widgets;
+mod xml;
 #[cfg(test)]
 mod tests;
 
@@ -375,18 +376,18 @@ fn main() {
 
     // Synthetic, disk-free validation of typo ranking.
     if args.len() >= 2 && args[1] == "--typo-test" {
-        let root = PathBuf::from("/Users/guzma");
+        let root = PathBuf::from("/Users/example");
         let mk = |p: &str, is_dir: bool| IndexEntry::new(&root, PathBuf::from(p), is_dir);
         let index = FileIndex {
             root: root.clone(),
             partial: false,
             entries: vec![
-                mk("/Users/guzma/Documents", true),
-                mk("/Users/guzma/Downloads", true),
-                mk("/Users/guzma/Music", true),
-                mk("/Users/guzma/go/pkg/mod/x/spec-example-documents", true),
-                mk("/Users/guzma/Documents/foo/DocumentSummaryInformation", false),
-                mk("/Users/guzma/Documents/report.docx", false),
+                mk("/Users/example/Documents", true),
+                mk("/Users/example/Downloads", true),
+                mk("/Users/example/Music", true),
+                mk("/Users/example/go/pkg/mod/x/spec-example-documents", true),
+                mk("/Users/example/Documents/foo/DocumentSummaryInformation", false),
+                mk("/Users/example/Documents/report.docx", false),
             ],
         };
         for q in ["documents", "dcouments", "documnets", "dwnloads", "musc"] {
@@ -424,7 +425,7 @@ fn main() {
         // Distinct file types (what prewarm actually builds).
         let mut types: HashSet<String> = HashSet::new();
         for e in &fast {
-            if let Some(k) = icon_key(&p.join(&e.name)) {
+            if let Some(k) = icon_key(&e.path(&p)) {
                 types.insert(k);
             }
         }
@@ -433,7 +434,7 @@ fn main() {
         ensure_base_icons();
         // Separate iconForFile from TIFFRepresentation to see which is slow.
         for e in fast.iter().filter(|e| !e.is_dir).take(3) {
-            let path = p.join(&e.name);
+            let path = e.path(&p);
             let ps = path.to_str().unwrap();
             let ws = NSWorkspace::sharedWorkspace();
             let ns = NSString::from_str(ps);
@@ -453,7 +454,7 @@ fn main() {
             if e.is_dir {
                 continue;
             }
-            let path = p.join(&e.name);
+            let path = e.path(&p);
             if let Some(k) = icon_key(&path) {
                 if !seen.insert(k) {
                     continue;

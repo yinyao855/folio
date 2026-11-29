@@ -467,6 +467,18 @@ pub(crate) struct Entry {
     pub(crate) created: Option<SystemTime>,
     /// Whether size/dates have been read (the fast first pass leaves them empty).
     pub(crate) loaded: bool,
+    /// Filesystem location when this row is displayed outside its physical parent.
+    pub(crate) target: Option<PathBuf>,
+}
+
+impl Entry {
+    pub(crate) fn unloaded(name: String, is_dir: bool) -> Self {
+        Self { name, is_dir, size: 0, modified: None, created: None, loaded: false, target: None }
+    }
+
+    pub(crate) fn path(&self, dir: &Path) -> PathBuf {
+        self.target.clone().unwrap_or_else(|| dir.join(&self.name))
+    }
 }
 
 /// A file's cloud-storage materialization state. Detected from the kernel's
@@ -526,6 +538,13 @@ pub(crate) enum RowRef {
 }
 
 impl Tab {
+    pub(crate) fn parent_dir(&self) -> Option<PathBuf> {
+        if self.remote.is_none() && crate::macos::icloud_container_for_docs(&self.current_dir).is_some() {
+            return Some(crate::macos::icloud_drive_root());
+        }
+        self.current_dir.parent().map(Path::to_path_buf)
+    }
+
     /// Sort `entries` by this tab's criterion, then (if grouping is on) stable-
     /// group them by kind and rebuild the section boundaries.
     pub(crate) fn resort(&mut self) {
@@ -859,6 +878,12 @@ pub(crate) struct ConflictEntry {
     pub(crate) dest_is_dir: bool,
     pub(crate) dest_size: Option<u64>,
     pub(crate) dest_modified: Option<SystemTime>,
+}
+
+pub(crate) struct ConfirmDropMove {
+    pub(crate) pane: usize,
+    pub(crate) dest_dir: PathBuf,
+    pub(crate) srcs: Vec<PathBuf>,
 }
 
 pub(crate) struct ConflictDialog {
@@ -1335,6 +1360,14 @@ pub(crate) fn format_size(is_dir: bool, size: u64) -> String {
 
 /// A short, human label for a path (last component; "/" → "Macintosh HD").
 pub(crate) fn path_label(p: &Path) -> String {
+    if p.file_name() == Some(std::ffi::OsStr::new("com~apple~CloudDocs")) {
+        return crate::i18n::s().icloud_drive.to_string();
+    }
+    if let Some(container) = crate::macos::icloud_container_for_docs(p) {
+        if let Some(name) = crate::macos::icloud_container_display_name(&container) {
+            return name;
+        }
+    }
     if p == Path::new("/") {
         return "Macintosh HD".to_string();
     }

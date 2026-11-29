@@ -16,6 +16,7 @@ use crate::macos::{icon_element_sized, ns_view_ptr};
 use crate::model::{items_label, path_label, RENAME_ERR_COLOR, ViewMode};
 use crate::prefs::{apply_prefs, prefs};
 use crate::preview::{
+    media_hide,
     build_preview, build_preview_content, cache_pdf_page, cache_preview, cached_pdf_meta,
     cached_pdf_page, cached_preview, gather_info, img_el, insert_pdf_page, lookup_info, MediaField,
     lookup_pdf_count, lookup_pdf_page, lookup_preview, media_kind, media_show, PDF_COUNT_CACHE,
@@ -28,7 +29,6 @@ use crate::settings::{info_row, settings_title};
 use crate::sftp::sftp_batch;
 use crate::theme::{Theme, theme, theme_is_dark};
 use super::Folio;
-
 
 impl Folio {
 
@@ -262,7 +262,8 @@ impl Folio {
     /// item's preview when it opens.
     pub(super) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
         let mut np = prefs();
-        np.preview = !np.preview;
+        np.preview = self.inspector_closed || !np.preview;
+        self.inspector_closed = false;
         let on = np.preview;
         apply_prefs(np, cx);
         if on {
@@ -292,7 +293,7 @@ impl Folio {
     }
 
     /// Header of the preview: icon, name, and "kind · size · modified".
-    fn render_preview_header(&self, sel: &Path) -> AnyElement {
+    fn render_preview_header(&self, sel: &Path, cx: &Context<Self>) -> AnyElement {
         let t = theme();
         let is_dir = sel.is_dir();
         let sub = lookup_info(sel)
@@ -320,6 +321,13 @@ impl Folio {
                     .child(div().truncate().text_color(rgb(t.text)).font_weight(FontWeight::SEMIBOLD).child(path_label(sel)))
                     .child(div().truncate().text_xs().text_color(rgb(t.text_dim)).child(sub)),
             )
+            .child(div().id("inspector-close").flex_none().px_2().rounded_md().cursor_pointer()
+                .hover(|d| d.bg(rgb(t.hover))).tooltip(crate::ui_widgets::tip(i18n::s().close_inspector))
+                .child("×").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.inspector_closed = true;
+                    media_hide();
+                    cx.notify();
+                })))
             .into_any_element()
     }
 
@@ -353,7 +361,7 @@ impl Folio {
         };
         let spinner = loading.is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(120));
         let body = match content {
-            Some(c) => self.render_preview_content(sel, &c, cx),
+            Some(c) => self.render_preview_content(sel, &c),
             None if loading.is_some() => div().into_any_element(),
             None => preview_placeholder(sel, i18n::s().no_preview),
         };
@@ -390,7 +398,7 @@ impl Folio {
             .into_any_element()
     }
 
-    fn render_preview_content(&self, sel: &Path, content: &Arc<PreviewContent>, _cx: &Context<Self>) -> AnyElement {
+    fn render_preview_content(&self, sel: &Path, content: &Arc<PreviewContent>) -> AnyElement {
         let t = theme();
         match &**content {
             PreviewContent::Image(handle) => {
@@ -399,6 +407,7 @@ impl Folio {
             }
             PreviewContent::Text { lines, truncated } => {
                 let n = lines.len();
+                let max_chars = lines.iter().map(|l| l.text.chars().count()).max().unwrap_or(0);
                 let gutter = (n.max(1).ilog10() as f32 + 1.0) * 7.5 + 10.0;
                 let content = content.clone();
                 let truncated = *truncated;
@@ -413,6 +422,7 @@ impl Folio {
                     .border_color(rgb(t.border))
                     .overflow_hidden()
                     .child(
+                        div().id("preview-text-hscroll").flex_1().min_h_0().overflow_x_scroll().child(
                         uniform_list("preview-text", n, move |range, _, _| {
                             let PreviewContent::Text { lines, .. } = &*content else { return Vec::new() };
                             let t = theme();
@@ -440,14 +450,14 @@ impl Folio {
                                                 .text_color(rgb(t.text_dim))
                                                 .child((ix + 1).to_string()),
                                         )
-                                        .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(t.text)).child(styled))
+                                        .child(div().flex_none().text_color(rgb(t.text)).child(styled))
                                         .into_any_element()
                                 })
                                 .collect()
                         })
-                        .flex_1()
+                        .w(px(gutter + max_chars as f32 * 7.4 + 24.0)).min_w_full().h_full()
                         .py_1()
-                        .track_scroll(self.preview_text_scroll.clone()),
+                        .track_scroll(self.preview_text_scroll.clone())),
                     )
                     .when(truncated, |d| d.child(preview_note(i18n::s().preview_text_limit)))
                     .into_any_element()
@@ -456,7 +466,7 @@ impl Folio {
                 .id("preview-md")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_scroll()
                 .track_scroll(&self.preview_scroll)
                 .flex()
                 .flex_col()
@@ -471,9 +481,10 @@ impl Folio {
                 .children(blocks.iter().map(render_md_block))
                 .into_any_element(),
             PreviewContent::Table { rows, truncated } => {
-                let mut grid = div().flex().flex_col().text_xs();
+                let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let mut grid = div().flex_none().min_w(px(120.0 * columns as f32)).flex().flex_col().text_xs();
                 for (r, row) in rows.iter().enumerate() {
-                    let mut line = div().flex().when(r == 0, |d| d.font_weight(FontWeight::SEMIBOLD).bg(rgb(t.surface)));
+                    let mut line = div().flex_none().min_h(px(20.0)).flex().when(r == 0, |d| d.font_weight(FontWeight::SEMIBOLD).bg(rgb(t.surface)));
                     for cell in row {
                         line = line.child(
                             div()
@@ -531,19 +542,20 @@ impl Folio {
                             .id("preview-listing")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .overflow_scroll()
                             .track_scroll(&self.preview_scroll)
                             .flex()
                             .flex_col()
+                            .items_start()
                             .children(items.iter().map(|(name, is_dir)| {
                                 let icon_path = if *archive { PathBuf::from(name) } else { sel.join(name) };
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .h(px(22.0))
+                                    .h(px(22.0)).flex_none()
                                     .child(icon_element_sized(&icon_path, *is_dir, 16.0))
-                                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(t.text)).child(name.clone()))
+                                    .child(div().flex_none().whitespace_nowrap().text_sm().text_color(rgb(t.text)).child(name.clone()))
                             }))
                             .when(items.len() < *total, |d| {
                                 d.child(div().text_xs().text_color(rgb(t.text_dim)).child(i18n::fmt_more(total - items.len())))
@@ -603,13 +615,13 @@ impl Folio {
         }
     }
 
-    /// The media file whose native player should be live right now: the
-    /// active tab's focused file, while the preview shows it and no gpui
-    /// overlay is open (a native view would draw over it).
+    /// AppKit subviews draw above GPUI. Only attach them to an unobstructed local preview.
     pub(super) fn media_target(&self) -> Option<PathBuf> {
-        let p = prefs();
-        let overlay = self.context_menu.is_some()
+        let overlay = self.fda_prompt
+            || self.context_menu.is_some()
             || self.palette_open
+            || self.inspector_closed
+            || self.confirm_drop_move.is_some()
             || self.confirm_delete.is_some()
             || self.conflict_dialog.is_some()
             || self.info_panel.is_some()
@@ -620,14 +632,13 @@ impl Folio {
             || self.group_dialog.is_some()
             || self.new_file_dialog.is_some()
             || self.sort_menu.is_some()
+            || !self.jobs.is_empty()
             || self.ssh_ask;
         let tab = self.active_tab();
-        if !p.preview || overlay || tab.remote.is_some() || tab.view == ViewMode::Gallery {
+        if !prefs().preview || overlay || tab.settings || tab.remote.is_some() || tab.view == ViewMode::Gallery {
             return None;
         }
-        let a = tab.anchor.clone()?;
-        media_kind(&a)?;
-        Some(a)
+        tab.anchor.as_deref().filter(|p| media_kind(p).is_some()).map(Path::to_owned)
     }
 
     // ----- PDF continuous view -----
@@ -678,17 +689,34 @@ impl Folio {
         cx.notify();
     }
 
+    fn jump_pdf_page(&mut self, index: usize, item_height: f32) {
+        self.preview_page = index;
+        let scroll = &self.pdf_scroll.0.borrow().base_handle;
+        let y = (index as f32 * item_height).min(f32::from(scroll.max_offset().height));
+        scroll.set_offset(point(scroll.offset().x, px(-y)));
+    }
+
     /// Every page of a PDF in one continuous, lazily rendered scroll, with a
     /// zoom pill (− 100% + Fit) and the current page number.
     fn render_pdf_view(&self, sel: &Path, meta: PdfMeta, cx: &Context<Self>) -> AnyElement {
         let t = theme();
-        let view_w = PDF_VIEW_W.with(|w| w.get()).max(200.0);
+        let measured = PDF_VIEW_W.with(|w| w.get());
+        let view_w = if measured > 0.0 { measured } else { self.preview_w };
         let page_w = ((view_w - 20.0) * self.pdf_zoom).max(80.0);
         let page_h = page_w * (meta.h / meta.w) as f32;
         let item_h = page_h + 10.0;
         let width_px = pdf_width_bucket(page_w);
-        let scrolled = -f32::from(self.pdf_scroll.0.borrow().base_handle.offset().y);
-        let current = ((scrolled + item_h * 0.4) / item_h).floor().max(0.0) as usize + 1;
+        let scroll = self.pdf_scroll.0.borrow().base_handle.clone();
+        let scrolled = -f32::from(scroll.offset().y);
+        let max_offset = f32::from(scroll.max_offset().height);
+        // At the bottom several short pages can share the same scroll offset.
+        // Keep the explicitly chosen page until the user scrolls away.
+        let target_offset = (self.preview_page as f32 * item_h).min(max_offset);
+        let current = if (target_offset - scrolled).abs() < 1.0 {
+            self.preview_page
+        } else {
+            ((scrolled + item_h * 0.4) / item_h).floor().max(0.0) as usize
+        }.min(meta.count.saturating_sub(1));
         let path = sel.to_path_buf();
         let list = uniform_list(
             "pdf-pages",
@@ -711,7 +739,7 @@ impl Folio {
                     .collect()
             }),
         )
-        .w(px(page_w + 20.0))
+        .flex_none().w(px(page_w + 20.0))
         .h_full()
         .track_scroll(self.pdf_scroll.clone());
         let btn = |id: &'static str, label: String| {
@@ -741,9 +769,9 @@ impl Folio {
                 div()
                     .id("pdf-hscroll")
                     .size_full()
-                    .when(self.pdf_zoom > 1.0, |d| d.overflow_x_scroll())
+                    .when(page_w + 20.0 > view_w, |d| d.overflow_x_scroll())
                     .flex()
-                    .when(self.pdf_zoom <= 1.0, |d| d.justify_center())
+                    .when(page_w + 20.0 <= view_w, |d| d.justify_center())
                     .child(list),
             )
             .child(
@@ -757,7 +785,17 @@ impl Folio {
                         .rounded_full()
                         .bg(rgba(0x000000b0))
                         .text_xs()
-                        .child(div().px_1().text_color(rgba(0xffffffcc)).child(i18n::fmt_page_of(current.min(meta.count), meta.count)))
+                        .when(meta.count > 1, |d| d.child(btn("pdf-page-prev", "‹".into())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.jump_pdf_page(current.saturating_sub(1), item_h);
+                                cx.notify();
+                            }))))
+                        .child(div().px_1().text_color(rgba(0xffffffcc)).child(i18n::fmt_page_of(current + 1, meta.count)))
+                        .when(meta.count > 1, |d| d.child(btn("pdf-page-next", "›".into())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.jump_pdf_page((current + 1).min(meta.count - 1), item_h);
+                                cx.notify();
+                            }))))
                         .child(btn("pdf-zoom-out", "−".into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_pdf(-1, cx))))
                         .child(div().text_color(rgba(0xffffffdd)).child(format!("{}%", (self.pdf_zoom * 100.0).round())))
                         .child(btn("pdf-zoom-in", "+".into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_pdf(1, cx))))
@@ -767,63 +805,28 @@ impl Folio {
             .into_any_element()
     }
 
-    /// The ‹ 2 / 14 › pager over a PDF preview.
-    fn pdf_pager(&self, sel: &Path, page: usize, count: usize, cx: &Context<Self>) -> AnyElement {
-        let prev_sel = sel.to_path_buf();
-        let next_sel = sel.to_path_buf();
-        let pager_btn = |id: &'static str, label: &'static str, enabled: bool| {
-            div()
-                .id(id)
-                .px_1p5()
-                .rounded_full()
-                .cursor_pointer()
-                .text_color(if enabled { rgba(0xffffffff) } else { rgba(0xffffff44) })
-                .when(enabled, |s| s.hover(|s| s.bg(rgba(0xffffff33))))
-                .child(label)
-        };
-        div()
-            .absolute()
-            .bottom_2()
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(rgba(0x000000aa))
-                    .text_xs()
-                    .child(pager_btn("pdf-prev", "‹", page > 0).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.preview_page > 0 {
-                            this.preview_page -= 1;
-                            let pg = this.preview_page;
-                            this.ensure_pdf_page(prev_sel.clone(), pg, cx);
-                            if pg > 0 {
-                                this.ensure_pdf_page(prev_sel.clone(), pg - 1, cx);
-                            }
-                            cx.notify();
-                        }
+    fn pdf_pager(&self, pdf: &Path, page: usize, count: usize, cx: &Context<Self>) -> AnyElement {
+        let button = |id, glyph, target: Option<usize>| {
+            let path = pdf.to_owned();
+            div().id(id).px_2().flex_none().rounded_full().child(glyph)
+                .when_some(target, |d, ix| d.cursor_pointer().hover(|s| s.bg(rgba(0xffffff33)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.preview_page = ix;
+                        this.preview_scroll.set_offset(point(px(0.), px(0.)));
+                        this.ensure_pdf_page(path.clone(), ix, cx);
+                        let next = if ix > page { ix.checked_add(1).filter(|n| *n < count) } else { ix.checked_sub(1) };
+                        if let Some(next) = next { this.ensure_pdf_page(path.clone(), next, cx); }
+                        cx.notify();
                     })))
-                    .child(div().text_color(rgba(0xffffffdd)).child(i18n::fmt_page_of(page + 1, count)))
-                    .child(pager_btn("pdf-next", "›", page + 1 < count).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let count = lookup_pdf_count(&next_sel).unwrap_or(1);
-                        if this.preview_page + 1 < count {
-                            this.preview_page += 1;
-                            let pg = this.preview_page;
-                            this.ensure_pdf_page(next_sel.clone(), pg, cx);
-                            if pg + 1 < count {
-                                this.ensure_pdf_page(next_sel.clone(), pg + 1, cx);
-                            }
-                            cx.notify();
-                        }
-                    }))),
-            )
-            .into_any_element()
+                .when(target.is_none(), |d| d.opacity(0.35))
+        };
+        div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
+            div().flex().items_center().max_w_full().gap_1().px_1().py_0p5()
+                .rounded_full().bg(rgba(0x000000aa)).text_xs().text_color(rgb(0xffffff))
+                .child(button("preview-prev", "‹", page.checked_sub(1)))
+                .child(div().flex_none().child(i18n::fmt_page_of(page + 1, count)))
+                .child(button("preview-next", "›", (page + 1 < count).then_some(page + 1)))
+        ).into_any_element()
     }
 
     /// The Information rows (when that feature is on).
@@ -859,7 +862,7 @@ impl Folio {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_preview_header(sel));
+            .child(self.render_preview_header(sel, cx));
         if show_preview {
             stack = stack
                 .child(settings_title(i18n::s().preview))
@@ -924,7 +927,7 @@ impl Folio {
         let p = prefs();
         let view = self.active_tab().view;
         let show_preview = p.preview && view != ViewMode::Gallery;
-        if (!show_preview && !p.info) || (p.preview && view == ViewMode::Columns) {
+        if self.inspector_closed || (!show_preview && !p.info) || (p.preview && view == ViewMode::Columns) {
             return None;
         }
         let sel = self.active_tab().anchor.clone()?;
