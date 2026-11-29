@@ -1,0 +1,1243 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::fs_listing::{
+    AnchorFallback, fallback_anchor, fingerprint, folder_size_lookup, folder_size_store,
+    FolderWatcher, FsBatch, info_cache_insert, invalidate_path_caches, Lru, NatKey,
+    natural_compare, read_entries, read_entries_fast, sort_entries, validate_listing_caches,
+};
+use crate::fs_ops::{
+    c_path, ConflictPolicy, copy_item, CopyCtx, JobProgress, keep_both_name, remove_staged,
+    rename_excl, rename_no_clobber, reverse_steps, revert_renames, run_transfer, STAGE_PREFIX,
+    sweep_stale_partials, TEST_BEFORE_DELETE, TEST_FORCE_EXDEV, TEST_NO_CLONE, TEST_TRASH,
+    transfer_undo_op, TransferKind, trash_unchanged, tree_stamp, UndoOp, zip_command,
+};
+use crate::keymap::{KeyAction, Keymap, pretty_keystroke};
+use crate::macos::run_with_deadline;
+use crate::model::{
+    BatchMode, BatchRename, ColumnWidths, Entry, group_digits, group_entries_by_kind, menu_layout,
+    MENU_ROW_H, MenuNode, mode_string, path_label, RowRef, SortKey, Tab, ViewMode,
+};
+use crate::prefs::{
+    Prefs, set_active_prefs, sort_key_from_name, sort_key_name, view_mode_from_key, view_mode_key,
+};
+use crate::preview::{
+    build_preview_content, format_duration, gather_info, lookup_info, MdBlock, media_kind,
+    pdf_meta, pdf_width_bucket, PreviewContent, ql_thumbnail, read_text_prefix,
+    render_pdf_page_cg,
+};
+use crate::search::{FileIndex, fold_query, Frecency, IndexEntry, MAX_FRECENCY_BIAS, TopK};
+
+#[test]
+fn run_with_deadline_kills_a_stalled_child() {
+    let mut slow = Command::new("/bin/sleep");
+    slow.arg("30");
+    let t = Instant::now();
+    let r = run_with_deadline(slow, Duration::from_millis(300));
+    assert!(r.unwrap_err().contains("timed out"));
+    assert!(t.elapsed() < Duration::from_secs(5), "should not wait for the child");
+
+    assert_eq!(run_with_deadline(Command::new("/usr/bin/true"), Duration::from_secs(5)), Ok(()));
+
+    let mut bad = Command::new("/bin/sh");
+    bad.args(["-c", "echo 'download: nope' >&2; exit 1"]);
+    assert_eq!(run_with_deadline(bad, Duration::from_secs(5)), Err("download: nope".to_string()));
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("shuffle-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn entry(name: &str, is_dir: bool, size: u64, modified: Option<SystemTime>) -> Entry {
+    Entry { name: name.into(), is_dir, size, modified, created: None, loaded: true }
+}
+
+fn names(entries: &[Entry]) -> Vec<&str> {
+    entries.iter().map(|e| e.name.as_str()).collect()
+}
+
+fn nat_sorted(list: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+    v.sort_by_cached_key(|n| NatKey::new(n));
+    v
+}
+
+#[test]
+fn compress_option_names_keeps_all_originals() {
+    let d = scratch("zip-option-names");
+    let names: Vec<String> = ["-m", "-T", "--", "ordinary.txt", "лапки\".txt"]
+        .into_iter().map(String::from).collect();
+    for name in &names { fs::write(d.join(name), name).unwrap(); }
+    let archive = d.join("archive.zip");
+    let status = zip_command(&d, &archive, &names).status().unwrap();
+    assert!(status.success());
+    let list = Command::new("unzip").args(["-Z1"]).arg(&archive).output().unwrap();
+    let entries = String::from_utf8(list.stdout).unwrap();
+    for name in &names {
+        assert_eq!(fs::read_to_string(d.join(name)).unwrap(), *name);
+        assert!(entries.lines().any(|line| line == name), "missing {name}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn copy_rejects_actual_descendant_and_accepts_external_symlink() {
+    let d = scratch("copy-descendant");
+    let src = d.join("src");
+    let outside = d.join("outside");
+    fs::create_dir_all(src.join("inside")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(src.join("file"), "kept").unwrap();
+    let alias = d.join("alias");
+    let external = d.join("external");
+    std::os::unix::fs::symlink(src.join("inside"), &alias).unwrap();
+    std::os::unix::fs::symlink(&outside, &external).unwrap();
+    // Check the engine boundary first with copying cancelled. On the old
+    // implementation this fails safely, without entering recursive staging.
+    let prog = JobProgress::default();
+    prog.cancel.store(true, Ordering::Relaxed);
+    let cx = CopyCtx { prog: &prog, clone: false, durable: false };
+    assert_eq!(copy_item(&src, &alias.join("staged"), &cx, None).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput);
+    TEST_NO_CLONE.set(true);
+    for kind in [TransferKind::Copy, TransferKind::Move] {
+        TEST_FORCE_EXDEV.set(true);
+        let out = run_transfer(&[(src.clone(), alias.join("copy"))], kind,
+            ConflictPolicy::Skip, &JobProgress::default());
+        TEST_FORCE_EXDEV.set(false);
+        assert!(out.placed.is_empty());
+        assert!(out.err.as_deref().is_some_and(|e| e.contains("own descendant")));
+        assert!(fs::read_dir(src.join("inside")).unwrap().next().is_none());
+    }
+    let out = run_transfer(&[(src.clone(), external.join("copy"))], TransferKind::Copy,
+        ConflictPolicy::Skip, &JobProgress::default());
+    TEST_NO_CLONE.set(false);
+    assert!(out.err.is_none(), "{:?}", out.err);
+    assert_eq!(fs::read_to_string(outside.join("copy/file")).unwrap(), "kept");
+    // A source symlink itself is copied as a symlink, not walked.
+    let out = run_transfer(&[(alias, outside.join("link"))], TransferKind::Copy,
+        ConflictPolicy::Skip, &JobProgress::default());
+    assert_eq!(out.placed.len(), 1);
+    assert!(fs::symlink_metadata(outside.join("link")).unwrap().file_type().is_symlink());
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn undo_detects_each_edited_entry_beside_future_mtime() {
+    let d = scratch("undo-future-mtime");
+    let copy = d.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::write(copy.join("future"), "x").unwrap();
+    fs::write(copy.join("edited"), "old").unwrap();
+    let future = fs::File::open(copy.join("future")).unwrap();
+    future.set_modified(SystemTime::now() + Duration::from_secs(86_400)).unwrap();
+    let stamp = tree_stamp(&copy);
+    std::thread::sleep(Duration::from_millis(10));
+    fs::write(copy.join("edited"), "NEW").unwrap();
+    let (trashed, changed) = trash_unchanged(vec![(copy.clone(), Some(stamp))]);
+    assert!(trashed.is_empty());
+    assert_eq!(changed, vec![copy.clone()]);
+    assert_eq!(fs::read_to_string(copy.join("edited")).unwrap(), "NEW");
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn cross_volume_move_reports_cleanup_permission_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("cleanup-permission");
+    let src = d.join("src");
+    let dst = d.join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("kept"), "original").unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+    TEST_FORCE_EXDEV.set(true);
+    let out = run_transfer(&[(src.clone(), dst.join("copy"))], TransferKind::Move,
+        ConflictPolicy::Skip, &JobProgress::default());
+    TEST_FORCE_EXDEV.set(false);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.placed.len(), 1);
+    assert!(src.join("kept").exists());
+    assert!(out.err.is_some(), "cleanup failure must be visible");
+    remove_staged(&d);
+    assert!(!d.exists());
+}
+
+#[test]
+fn unreadable_snapshot_never_authorizes_undo() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("unreadable-stamp");
+    let copy = d.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::write(copy.join("file"), "data").unwrap();
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
+    let stamp = tree_stamp(&copy);
+    assert!(!stamp.complete);
+    let (trashed, changed) = trash_unchanged(vec![(copy.clone(), Some(stamp))]);
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(trashed.is_empty());
+    assert_eq!(changed, vec![copy.clone()]);
+    assert_eq!(fs::read_to_string(copy.join("file")).unwrap(), "data");
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn partial_move_undo_redo_preserves_retained_sources() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("partial-undo");
+    let src = d.join("src");
+    let dest = d.join("dest");
+    let trash = d.join("trash");
+    fs::create_dir_all(src.join("locked")).unwrap();
+    fs::create_dir(&trash).unwrap();
+    fs::write(src.join("moved"), "moved data").unwrap();
+    fs::write(src.join("locked/kept"), "retained data").unwrap();
+    fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    TEST_FORCE_EXDEV.set(true);
+    let out = run_transfer(&[(src.clone(), dest.clone())], TransferKind::Move,
+        ConflictPolicy::Skip, &JobProgress::default());
+    TEST_FORCE_EXDEV.set(false);
+    assert!(out.err.is_some());
+    assert!(!src.join("moved").exists());
+    assert!(src.join("locked/kept").exists());
+    // A later edit to the retained source must survive undo and redo.
+    fs::write(src.join("locked/kept"), "user edit").unwrap();
+    let UndoOp::Steps(steps) = transfer_undo_op(TransferKind::Move, out.placed, false) else { panic!("partial move needs exact undo"); };
+    TEST_TRASH.with(|t| *t.borrow_mut() = Some(trash));
+    let (redo, err) = reverse_steps(steps, &JobProgress::default());
+    assert!(err.is_none(), "{err:?}");
+    assert!(!dest.exists());
+    assert_eq!(fs::read_to_string(src.join("moved")).unwrap(), "moved data");
+    assert_eq!(fs::read_to_string(src.join("locked/kept")).unwrap(), "user edit");
+    let (undo, err) = reverse_steps(redo, &JobProgress::default());
+    assert!(err.is_none(), "{err:?}");
+    assert!(dest.join("moved").exists());
+    assert!(!src.join("moved").exists());
+    assert_eq!(fs::read_to_string(src.join("locked/kept")).unwrap(), "user edit");
+    let (_, err) = reverse_steps(undo, &JobProgress::default());
+    assert!(err.is_none(), "{err:?}");
+    assert!(!dest.exists());
+    TEST_TRASH.with(|t| *t.borrow_mut() = None);
+    fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    remove_staged(&d);
+    assert!(!d.exists());
+}
+
+#[test]
+fn partial_move_undo_keeps_complete_copy_when_restore_is_blocked() {
+    let d = scratch("partial-undo-conflict");
+    let src = d.join("src");
+    let dest = d.join("dest");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("removed"), "original").unwrap();
+    fs::write(src.join("retained"), "old").unwrap();
+    let retained = src.join("retained");
+    TEST_BEFORE_DELETE.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+        fs::write(&retained, "changed during copy").unwrap();
+    })));
+    TEST_FORCE_EXDEV.set(true);
+    let out = run_transfer(&[(src.clone(), dest.clone())], TransferKind::Move,
+        ConflictPolicy::Skip, &JobProgress::default());
+    TEST_FORCE_EXDEV.set(false);
+    TEST_BEFORE_DELETE.with(|h| *h.borrow_mut() = None);
+    assert!(out.err.is_some());
+    fs::write(src.join("removed"), "newcomer").unwrap();
+    let UndoOp::Steps(steps) = transfer_undo_op(TransferKind::Move, out.placed, false) else { panic!(); };
+    let (inverse, err) = reverse_steps(steps, &JobProgress::default());
+    assert!(err.is_some());
+    assert!(inverse.is_empty());
+    assert_eq!(fs::read_to_string(src.join("removed")).unwrap(), "newcomer");
+    assert_eq!(fs::read_to_string(dest.join("removed")).unwrap(), "original");
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn read_only_folders_copy_move_and_rename() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("ro-folder");
+    let ro = d.join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::write(ro.join("f"), "x").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // Copy (walked, as across volumes) keeps the read-only mode.
+    TEST_NO_CLONE.set(true);
+    let out = run_transfer(&[(ro.clone(), d.join("copy"))], TransferKind::Copy, ConflictPolicy::Skip, &JobProgress::default());
+    TEST_NO_CLONE.set(false);
+    assert!(out.err.is_none(), "{:?}", out.err);
+    assert_eq!(mode(&d.join("copy")), 0o555);
+    // Cloned copy too.
+    let out = run_transfer(&[(ro.clone(), d.join("clone"))], TransferKind::Copy, ConflictPolicy::Skip, &JobProgress::default());
+    assert!(out.err.is_none(), "{:?}", out.err);
+    assert_eq!(mode(&d.join("clone")), 0o555);
+    // Rename and move keep it as well.
+    rename_excl(&ro, &d.join("renamed")).unwrap();
+    assert_eq!(mode(&d.join("renamed")), 0o555);
+    fs::create_dir(d.join("sub")).unwrap();
+    rename_excl(&d.join("renamed"), &d.join("sub/moved")).unwrap();
+    assert_eq!(mode(&d.join("sub/moved")), 0o555);
+    remove_staged(&d);
+}
+
+#[test]
+fn natural_sort_numbers_case_and_unicode() {
+    // Digit runs compare numerically, not lexically.
+    assert_eq!(nat_sorted(&["file10", "file2", "file1"]), ["file1", "file2", "file10"]);
+    assert_eq!(nat_sorted(&["v1.10", "v1.9", "v1.2"]), ["v1.2", "v1.9", "v1.10"]);
+    // Equal numbers: leading zeros only break the tie, deterministically.
+    assert_eq!(nat_sorted(&["a1", "a01", "a001"]), ["a001", "a01", "a1"]);
+    assert_eq!(nat_sorted(&["a01c", "a1b"]), ["a1b", "a01c"]);
+    // Case-insensitive, with the raw name settling exact folds.
+    assert_eq!(nat_sorted(&["banana", "Apple", "cherry"]), ["Apple", "banana", "cherry"]);
+    assert_eq!(nat_sorted(&["readme", "README", "Readme"]), ["README", "Readme", "readme"]);
+    // Non-ASCII names fold case too (Ö/ö sort together), numbers included.
+    assert_eq!(nat_sorted(&["öl10", "Öl2", "ÖL1"]), ["ÖL1", "Öl2", "öl10"]);
+    assert_eq!(nat_sorted(&["Ärger", "zebra", "ärger"]), ["zebra", "Ärger", "ärger"]);
+    // Huge digit runs don't overflow.
+    assert_eq!(
+        nat_sorted(&["x99999999999999999999999", "x100000000000000000000000"]),
+        ["x99999999999999999999999", "x100000000000000000000000"]
+    );
+    assert_eq!(natural_compare(b"abc", b"abc"), std::cmp::Ordering::Equal);
+    assert_eq!(natural_compare(b"ab", b"abc"), std::cmp::Ordering::Less);
+}
+
+#[test]
+fn group_by_kind_row_mapping() {
+    let t = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+    let mut v = vec![
+        entry("b.pdf", false, 1, t),
+        entry("a.png", false, 1, t),
+        entry("dir", true, 0, t),
+        entry("a.pdf", false, 1, t),
+    ];
+    sort_entries(&mut v, SortKey::Name, true);
+    let marks = group_entries_by_kind(&mut v, false);
+    // Broad categories in a fixed order: Folders, Images, PDF.
+    assert_eq!(marks.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Folders", "Images", "PDF"]);
+    assert_eq!(marks.iter().map(|m| m.2).collect::<Vec<_>>(), [1, 1, 2]);
+    let n: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(n, ["dir", "a.png", "a.pdf", "b.pdf"]);
+    let mut tab = Tab::new(PathBuf::from("/"));
+    tab.entries = v;
+    set_active_prefs(Prefs { group_by_kind: true, ..Prefs::default() });
+    tab.group_marks = marks;
+    assert!(tab.grouped());
+    assert_eq!(tab.rows_len(), 9);
+    let refs: Vec<_> = (0..9).map(|r| tab.row_ref(r).unwrap()).collect();
+    assert_eq!(
+        refs,
+        [
+            RowRef::Header(0), RowRef::Entry(0),
+            RowRef::Spacer, RowRef::Header(1), RowRef::Entry(1),
+            RowRef::Spacer, RowRef::Header(2), RowRef::Entry(2), RowRef::Entry(3),
+        ]
+    );
+    assert!(tab.row_ref(9).is_none());
+    for e in 0..4 {
+        assert_eq!(tab.row_ref(tab.entry_row(e)), Some(RowRef::Entry(e)));
+    }
+}
+
+#[test]
+fn sort_ties_break_by_natural_name_deterministically() {
+    let t = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+    let later = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2000));
+    let base = vec![
+        entry("file10", false, 5, t),
+        entry("File2", false, 5, t),
+        entry("dir", true, 0, later),
+        entry("file1", false, 9, t),
+    ];
+    // Any input order gives the same output, for every key and direction.
+    for key in [SortKey::None, SortKey::Name, SortKey::Kind, SortKey::Modified, SortKey::Size] {
+        for asc in [true, false] {
+            let mut a = base.clone();
+            let mut b: Vec<Entry> = base.iter().rev().cloned().collect();
+            sort_entries(&mut a, key, asc);
+            sort_entries(&mut b, key, asc);
+            assert_eq!(names(&a), names(&b), "{:?} asc={asc}", key.label());
+        }
+    }
+    let mut v = base.clone();
+    sort_entries(&mut v, SortKey::None, true);
+    assert_eq!(names(&v), ["dir", "file1", "File2", "file10"]);
+    // Equal sizes keep natural A→Z even when sorting descending.
+    sort_entries(&mut v, SortKey::Size, false);
+    assert_eq!(names(&v), ["file1", "File2", "file10", "dir"]);
+    sort_entries(&mut v, SortKey::Modified, false);
+    assert_eq!(names(&v), ["dir", "file1", "File2", "file10"]);
+    sort_entries(&mut v, SortKey::Name, false);
+    assert_eq!(names(&v), ["file10", "File2", "file1", "dir"]);
+}
+
+#[test]
+fn parallel_read_entries_matches_disk() {
+    let d = scratch("par-read");
+    for i in 0..300 {
+        fs::write(d.join(format!("f{i}.txt")), vec![b'x'; i]).unwrap();
+    }
+    fs::create_dir(d.join("sub")).unwrap();
+    let full = read_entries(&d);
+    assert_eq!(full.len(), 301);
+    assert!(full.iter().all(|e| e.loaded));
+    // Folders first, then natural order.
+    assert_eq!(full[0].name, "sub");
+    assert!(full[0].is_dir);
+    assert_eq!(names(&full[1..4]), ["f0.txt", "f1.txt", "f2.txt"]);
+    assert_eq!(full[300].name, "f299.txt");
+    for e in &full[1..] {
+        let i: u64 = e.name[1..e.name.len() - 4].parse().unwrap();
+        assert_eq!(e.size, i, "{}", e.name);
+        assert!(e.modified.is_some());
+    }
+    // Same names and order as the cheap pass.
+    assert_eq!(names(&full), names(&read_entries_fast(&d)));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn caches_invalidate_on_fingerprint_change() {
+    let d = scratch("cache-fp");
+    let sub = d.join("sub");
+    let file = d.join("a.txt");
+    fs::create_dir(&sub).unwrap();
+    fs::write(&file, "one").unwrap();
+    let sub_mtime = fs::metadata(&sub).unwrap().modified().ok();
+    folder_size_store(sub.clone(), sub_mtime, 42);
+    info_cache_insert(file.clone(), gather_info(&file), fingerprint(&file));
+    // Unchanged listing: both survive.
+    validate_listing_caches(&d, &read_entries(&d));
+    assert_eq!(folder_size_lookup(&sub), Some(42));
+    assert!(lookup_info(&file).is_some());
+    // A child added to `sub` bumps its mtime; the file grows in place.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(sub.join("new"), "x").unwrap();
+    fs::write(&file, "longer").unwrap();
+    validate_listing_caches(&d, &read_entries(&d));
+    assert_eq!(folder_size_lookup(&sub), None);
+    assert!(lookup_info(&file).is_none());
+    // Watcher-path invalidation drops every ancestor's total.
+    folder_size_store(d.clone(), None, 7);
+    folder_size_store(sub.clone(), None, 7);
+    invalidate_path_caches(&sub.join("new"));
+    assert_eq!((folder_size_lookup(&d), folder_size_lookup(&sub)), (None, None));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn lru_evicts_least_recently_used() {
+    let mut c: Lru<u32, u32> = Lru::new(8);
+    for i in 0..8 {
+        c.insert(i, i);
+    }
+    // Touch 0 so it's the most recent; inserting past the cap evicts the
+    // oldest quarter (1 and 2), not 0.
+    assert_eq!(c.get(&0), Some(&0));
+    c.insert(100, 100);
+    assert!(c.len() <= 8);
+    assert_eq!(c.get(&0), Some(&0));
+    assert_eq!(c.get(&1), None);
+    assert_eq!(c.get(&100), Some(&100));
+}
+
+#[test]
+fn anchor_falls_back_to_previous_row() {
+    let old: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+    let alive = |keep: &'static [&'static str]| move |n: &str| keep.contains(&n);
+    assert_eq!(fallback_anchor(&old, "c", alive(&["a", "b", "c", "d"])), AnchorFallback::Keep);
+    // "c" deleted → the row above it.
+    assert_eq!(fallback_anchor(&old, "c", alive(&["a", "b", "d"])), AnchorFallback::Move(1));
+    // "b" and "c" deleted → still walks up past the gap.
+    assert_eq!(fallback_anchor(&old, "c", alive(&["a", "d"])), AnchorFallback::Move(0));
+    // Nothing above survives → the next row below.
+    assert_eq!(fallback_anchor(&old, "a", alive(&["c", "d"])), AnchorFallback::Move(2));
+    assert_eq!(fallback_anchor(&old, "b", alive(&[])), AnchorFallback::Clear);
+    // An anchor the old listing never had (e.g. just created) is left be.
+    assert_eq!(fallback_anchor(&old, "zz", alive(&["a"])), AnchorFallback::Keep);
+}
+
+#[test]
+fn watcher_reports_new_and_growing_files() {
+    let d = scratch("watch");
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let w = FolderWatcher::spawn(tx).expect("watcher");
+    w.set(vec![d.clone()]);
+    // Wait until the thread has the folder watched.
+    let t0 = Instant::now();
+    while !w.covered.lock().unwrap().contains(&d) {
+        assert!(t0.elapsed() < Duration::from_secs(2), "watch never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let next_batch = |rx: &mut futures::channel::mpsc::UnboundedReceiver<FsBatch>| {
+        let t0 = Instant::now();
+        loop {
+            if let Ok(b) = rx.try_recv() {
+                return Some(b);
+            }
+            if t0.elapsed() > Duration::from_secs(2) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let f = d.join("download.part");
+    fs::write(&f, "abc").unwrap();
+    let b = next_batch(&mut rx).expect("no event for a new file within 2 s");
+    assert!(b.dirs.contains(&d), "{b:?}");
+    // Drain, then an in-place append (a growing download) reports too.
+    std::thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {}
+    {
+        use std::io::Write;
+        let mut h = fs::OpenOptions::new().append(true).open(&f).unwrap();
+        h.write_all(b"more bytes").unwrap();
+    }
+    let b = next_batch(&mut rx).expect("no event for an in-place write within 2 s");
+    assert!(b.dirs.contains(&d), "{b:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn fit_fills_wide_panes_with_name() {
+    let w = ColumnWidths::default().fit(1200.0);
+    assert_eq!((w.kind, w.date, w.size), (165.0, 185.0, 90.0));
+    assert_eq!(w.name, 1200.0 - 440.0);
+}
+
+#[test]
+fn fit_shrinks_then_scrolls_never_hides() {
+    // Squeezed but everything still fits above minimums.
+    let w = ColumnWidths::default().fit(560.0);
+    assert!(w.kind > 0.0 && w.date > 0.0 && w.size > 0.0);
+    assert!((w.name + w.kind + w.date + w.size - 560.0).abs() < 0.01);
+    assert!(w.name >= 180.0 - 0.01);
+    // Narrower than the minimums: every column stays, at its minimum,
+    // and the total overflows the pane (horizontal scroll).
+    let w = ColumnWidths::default().fit(260.0);
+    assert_eq!((w.name, w.kind, w.date, w.size), (180.0, 70.0, 110.0, 60.0));
+    assert!(w.name + w.kind + w.date + w.size > 260.0);
+    // Unmeasured pane: preferences untouched.
+    assert_eq!(ColumnWidths::default().fit(0.0).name, 320.0);
+}
+
+#[test]
+fn batch_plan_modes_and_conflicts() {
+    let d = scratch("batch");
+    let a = d.join("IMG_001.jpg");
+    let b = d.join("IMG_002.jpg");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    fs::write(d.join("taken.jpg"), "x").unwrap();
+    let mut br = BatchRename {
+        pane: 0,
+        targets: vec![a.clone(), b.clone()],
+        mode: BatchMode::Replace,
+        a: "IMG_".into(),
+        b: "Trip ".into(),
+        field: 0,
+        after: true,
+    };
+    let names: Vec<String> = br.plan().iter().map(|(_, t, _)| path_label(t)).collect();
+    assert_eq!(names, ["Trip 001.jpg", "Trip 002.jpg"]);
+
+    br.mode = BatchMode::Number;
+    br.a = "Beach".into();
+    br.b = "7".into();
+    let names: Vec<String> = br.plan().iter().map(|(_, t, _)| path_label(t)).collect();
+    assert_eq!(names, ["Beach 7.jpg", "Beach 8.jpg"]);
+
+    br.mode = BatchMode::Add;
+    br.a = "-v2".into();
+    let names: Vec<String> = br.plan().iter().map(|(_, t, _)| path_label(t)).collect();
+    assert_eq!(names, ["IMG_001-v2.jpg", "IMG_002-v2.jpg"]);
+
+    // Everything → the same name, or onto an existing file: blocked.
+    br.mode = BatchMode::Replace;
+    br.a = "IMG_00".into();
+    br.b = "".into();
+    br.targets = vec![a.clone()];
+    br.a = "IMG_001".into();
+    br.b = "taken".into();
+    assert!(br.plan()[0].2.is_some());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn transfer_copy_move_and_no_clobber() {
+    let d = scratch("xfer");
+    let src = d.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("sub/f.txt"), "hello").unwrap();
+    std::os::unix::fs::symlink("sub/f.txt", src.join("link")).unwrap();
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    let skip = ConflictPolicy::Skip;
+
+    let prog = JobProgress::default();
+    let out = run_transfer(&[(src.clone(), dst.join("copy"))], TransferKind::Copy, skip, &prog);
+    assert!(out.err.is_none(), "{:?}", out.err);
+    assert_eq!(out.placed.len(), 1);
+    assert_eq!(fs::read_to_string(dst.join("copy/sub/f.txt")).unwrap(), "hello");
+    assert!(fs::symlink_metadata(dst.join("copy/link")).unwrap().file_type().is_symlink());
+    assert_eq!(prog.done.load(Ordering::Relaxed), 5);
+
+    // Destination exists → skipped, nothing overwritten.
+    let out = run_transfer(&[(src.clone(), dst.join("copy"))], TransferKind::Copy, skip, &prog);
+    assert!(out.placed.is_empty() && out.err.is_some());
+
+    // Same-volume move is a rename.
+    let out = run_transfer(&[(src.clone(), dst.join("moved"))], TransferKind::Move, skip, &prog);
+    assert_eq!(out.placed.len(), 1);
+    assert!(!src.exists() && dst.join("moved/sub/f.txt").exists());
+
+    // Cancelled before starting: nothing copied, no partial left behind.
+    let cancelled = JobProgress::default();
+    cancelled.cancel.store(true, Ordering::Relaxed);
+    let out = run_transfer(&[(dst.join("moved"), dst.join("c2"))], TransferKind::Copy, skip, &cancelled);
+    assert!(out.placed.is_empty() && !dst.join("c2").exists());
+    assert!(partials(&dst).is_empty());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Leftover `.shuffle-partial-*` names in `dir`.
+fn partials(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(STAGE_PREFIX))
+        .collect()
+}
+
+#[test]
+fn racing_transfers_never_clobber() {
+    let d = scratch("race");
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    let srcs: Vec<PathBuf> = (0..8)
+        .map(|i| {
+            let p = d.join(format!("s{i}"));
+            fs::create_dir(&p).unwrap();
+            fs::write(p.join("t.txt"), format!("writer {i}")).unwrap();
+            p.join("t.txt")
+        })
+        .collect();
+    let race = |kind: TransferKind, policy: ConflictPolicy| -> usize {
+        let gate = std::sync::Barrier::new(srcs.len());
+        std::thread::scope(|s| {
+            let hs: Vec<_> = srcs
+                .iter()
+                .map(|src| {
+                    let (gate, dest) = (&gate, dst.join("t.txt"));
+                    s.spawn(move || {
+                        gate.wait();
+                        run_transfer(&[(src.clone(), dest)], kind, policy, &JobProgress::default()).placed.len()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        })
+    };
+    // Eight copies race for one name: exactly one wins, intact.
+    assert_eq!(race(TransferKind::Copy, ConflictPolicy::Skip), 1);
+    assert!(fs::read_to_string(dst.join("t.txt")).unwrap().starts_with("writer "));
+    assert!(partials(&dst).is_empty());
+    // Moves onto the now-taken name all fail and keep their sources.
+    assert_eq!(race(TransferKind::Move, ConflictPolicy::Skip), 0);
+    assert!(srcs.iter().all(|s| s.exists()));
+    // Keep Both: everyone lands, each under its own name.
+    fs::remove_file(dst.join("t.txt")).unwrap();
+    assert_eq!(race(TransferKind::Copy, ConflictPolicy::KeepBoth), 8);
+    let mut names: Vec<String> =
+        fs::read_dir(&dst).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut want: Vec<String> = std::iter::once("t.txt".to_string()).chain((2..=8).map(|n| format!("t {n}.txt"))).collect();
+    want.sort();
+    assert_eq!(names, want);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn failed_copy_never_appears_under_final_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("staged");
+    let src = d.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join("sub/locked.txt"), "secret").unwrap();
+    fs::set_permissions(src.join("sub/locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    TEST_NO_CLONE.set(true);
+    let out = run_transfer(&[(src.clone(), dst.join("src"))], TransferKind::Copy, ConflictPolicy::Skip, &JobProgress::default());
+    TEST_NO_CLONE.set(false);
+    fs::set_permissions(src.join("sub/locked.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(out.placed.is_empty() && out.err.is_some());
+    assert!(!dst.join("src").exists());
+    assert!(partials(&dst).is_empty());
+    // A dead process's partial is only swept once it's a day old.
+    let stale = dst.join(format!("{STAGE_PREFIX}999999-0-x"));
+    fs::create_dir(&stale).unwrap();
+    sweep_stale_partials(&dst);
+    assert!(stale.exists(), "too fresh to sweep");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cancel_stops_mid_file() {
+    let d = scratch("cancel");
+    let big = d.join("big.bin");
+    let size = 512u64 << 20;
+    {
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(size).unwrap();
+    }
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    let prog = JobProgress::default();
+    TEST_NO_CLONE.set(true);
+    let started = Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            // Cancel as soon as the copy is visibly under way.
+            while prog.done.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            prog.cancel.store(true, Ordering::Relaxed);
+        });
+        run_transfer(&[(big.clone(), dst.join("big.bin"))], TransferKind::Copy, ConflictPolicy::Skip, &prog)
+    });
+    TEST_NO_CLONE.set(false);
+    let done = prog.done.load(Ordering::Relaxed);
+    assert!(out.placed.is_empty());
+    assert!(done > 0 && done < size, "progress inside the file, stopped early: {done}");
+    assert!(!dst.join("big.bin").exists());
+    assert!(partials(&dst).is_empty());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cross_volume_move_keeps_changed_sources() {
+    let d = scratch("xvol");
+    let make = |root: &Path| {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), "aaa").unwrap();
+        fs::write(root.join("b.txt"), "bbb").unwrap();
+        fs::write(root.join("sub/c.txt"), "ccc").unwrap();
+    };
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    TEST_FORCE_EXDEV.set(true);
+
+    // Clean copy + delete: everything arrives, the source is gone.
+    let clean = d.join("clean");
+    make(&clean);
+    let out = run_transfer(&[(clean.clone(), dst.join("clean"))], TransferKind::Move, ConflictPolicy::Skip, &JobProgress::default());
+    assert!(out.err.is_none(), "{:?}", out.err);
+    assert!(!clean.exists());
+    assert_eq!(fs::read_to_string(dst.join("clean/sub/c.txt")).unwrap(), "ccc");
+
+    // A source edited mid-move is kept (and so is its folder).
+    let src = d.join("src");
+    make(&src);
+    let a = src.join("a.txt");
+    TEST_BEFORE_DELETE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            fs::write(&a, "edited during the move").unwrap();
+        }))
+    });
+    let out = run_transfer(&[(src.clone(), dst.join("src"))], TransferKind::Move, ConflictPolicy::Skip, &JobProgress::default());
+    TEST_BEFORE_DELETE.with(|h| *h.borrow_mut() = None);
+    TEST_FORCE_EXDEV.set(false);
+    assert_eq!(out.placed.len(), 1);
+    assert!(out.err.as_deref().is_some_and(|e| e.contains("changed during the move")), "{:?}", out.err);
+    assert_eq!(fs::read_to_string(dst.join("src/a.txt")).unwrap(), "aaa");
+    assert_eq!(fs::read_to_string(dst.join("src/sub/c.txt")).unwrap(), "ccc");
+    assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "edited during the move");
+    assert!(!src.join("b.txt").exists() && !src.join("sub").exists());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn folder_metadata_survives_copy() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let d = scratch("meta");
+    let src = d.join("src");
+    fs::create_dir_all(src.join("inner")).unwrap();
+    fs::write(src.join("inner/f.txt"), "x").unwrap();
+    let set_mtime = |p: &Path, secs: i64| {
+        let c = c_path(p).unwrap();
+        let ts = [libc::timespec { tv_sec: secs, tv_nsec: 0 }, libc::timespec { tv_sec: secs, tv_nsec: 0 }];
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) }, 0);
+    };
+    let c = c_path(&src).unwrap();
+    let (xname, val) = (c"com.shuffle.test", b"kept");
+    assert_eq!(
+        unsafe { libc::setxattr(c.as_ptr(), xname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) },
+        0
+    );
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+    set_mtime(&src.join("inner"), 978_307_200); // 2001-01-01
+    set_mtime(&src, 1_000_000_000);
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    // Walked (no clone) and cloned copies alike.
+    for (no_clone, name) in [(true, "walked"), (false, "cloned")] {
+        TEST_NO_CLONE.set(no_clone);
+        let out = run_transfer(&[(src.clone(), dst.join(name))], TransferKind::Copy, ConflictPolicy::Skip, &JobProgress::default());
+        TEST_NO_CLONE.set(false);
+        assert!(out.err.is_none(), "{:?}", out.err);
+        let copy = dst.join(name);
+        let md = fs::metadata(&copy).unwrap();
+        assert_eq!(md.mode() & 0o777, 0o750, "{name}");
+        assert_eq!(md.mtime(), 1_000_000_000, "{name}");
+        assert_eq!(fs::metadata(copy.join("inner")).unwrap().mtime(), 978_307_200, "{name}");
+        let mut buf = [0u8; 16];
+        let cc = c_path(&copy).unwrap();
+        let n = unsafe { libc::getxattr(cc.as_ptr(), xname.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+        assert_eq!(&buf[..n.max(0) as usize], b"kept", "{name}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn undo_redo_round_trips() {
+    let d = scratch("undo");
+    let trash = d.join("trash");
+    fs::create_dir(&trash).unwrap();
+    TEST_TRASH.with(|t| *t.borrow_mut() = Some(trash.clone()));
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    fs::write(d.join("f.txt"), "original").unwrap();
+
+    // Copy → undo trashes the untouched copy → redo puts it back.
+    let out = run_transfer(&[(d.join("f.txt"), dst.join("f.txt"))], TransferKind::Copy, ConflictPolicy::Skip, &JobProgress::default());
+    let UndoOp::Placed(items) = transfer_undo_op(TransferKind::Copy, out.placed, false) else { panic!() };
+    let (trashed, changed) = trash_unchanged(items);
+    assert!(changed.is_empty() && trashed.len() == 1 && !dst.join("f.txt").exists());
+    let back: Vec<_> = trashed.into_iter().map(|(orig, now)| (now, orig)).collect();
+    let mut out = run_transfer(&back, TransferKind::Move, ConflictPolicy::Skip, &JobProgress::default());
+    for p in &mut out.placed {
+        p.stamp.get_or_insert_with(|| tree_stamp(&p.dest));
+    }
+    assert_eq!(fs::read_to_string(dst.join("f.txt")).unwrap(), "original");
+    // Edited since → undo leaves it alone.
+    let UndoOp::Placed(items) = transfer_undo_op(TransferKind::Move, out.placed, true) else { panic!() };
+    std::thread::sleep(Duration::from_millis(10));
+    fs::write(dst.join("f.txt"), "edited!!").unwrap();
+    let (trashed, changed) = trash_unchanged(items);
+    assert!(trashed.is_empty() && changed.len() == 1 && dst.join("f.txt").exists());
+
+    // A batch that swapped two names reverts, and the inverse redoes it.
+    let (a, b) = (d.join("a"), d.join("b"));
+    fs::write(&a, "was b").unwrap();
+    fs::write(&b, "was a").unwrap();
+    let swapped = vec![(a.clone(), b.clone()), (b.clone(), a.clone())];
+    let done = revert_renames(&swapped);
+    assert_eq!(done.len(), 2);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "was a");
+    let inverse: Vec<_> = done.into_iter().map(|(from, to)| (to, from)).collect();
+    assert_eq!(revert_renames(&inverse).len(), 2);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "was b");
+
+    // Undoing a rename never clobbers whatever took the old name since.
+    let (x, y) = (d.join("x"), d.join("y"));
+    fs::write(&y, "renamed").unwrap();
+    fs::write(&x, "newcomer").unwrap();
+    assert!(revert_renames(&[(x.clone(), y.clone())]).is_empty());
+    assert_eq!(fs::read_to_string(&x).unwrap(), "newcomer");
+    assert_eq!(fs::read_to_string(&y).unwrap(), "renamed");
+    // Case-only renames are staged, not refused.
+    let (lower, upper) = (d.join("case.txt"), d.join("CASE.txt"));
+    fs::write(&lower, "c").unwrap();
+    rename_no_clobber(&lower, &upper).unwrap();
+    assert!(fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name() == "CASE.txt"));
+    TEST_TRASH.with(|t| *t.borrow_mut() = None);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn keep_both_names() {
+    assert_eq!(keep_both_name("alpha.txt", 1), "alpha 2.txt");
+    assert_eq!(keep_both_name("alpha.txt", 2), "alpha 3.txt");
+    assert_eq!(keep_both_name("alpha 2.txt", 1), "alpha 3.txt");
+    assert_eq!(keep_both_name("Folder", 1), "Folder 2");
+    assert_eq!(keep_both_name(".hidden", 1), ".hidden 2");
+    assert_eq!(keep_both_name("x copy", 1), "x copy 2");
+    assert_eq!(keep_both_name("v 01.txt", 1), "v 01 2.txt");
+    let d = scratch("keepboth");
+    fs::write(d.join("n.txt"), "1").unwrap();
+    let dst = d.join("dst");
+    fs::create_dir(&dst).unwrap();
+    let pairs = vec![(d.join("n.txt"), dst.join("n.txt")), (d.join("n.txt"), dst.join("n.txt"))];
+    let out = run_transfer(&pairs, TransferKind::Copy, ConflictPolicy::KeepBoth, &JobProgress::default());
+    let names: Vec<_> = out.placed.iter().map(|p| path_label(&p.dest)).collect();
+    assert_eq!(names, ["n.txt", "n 2.txt"]);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn mode_and_digits_formatting() {
+    assert_eq!(mode_string(0o755, true), "drwxr-xr-x (755)");
+    assert_eq!(mode_string(0o640, false), "-rw-r----- (640)");
+    assert_eq!(group_digits(1234567), "1,234,567");
+    assert_eq!(group_digits(12), "12");
+}
+
+#[test]
+fn preview_content_kinds() {
+    let d = scratch("preview");
+    fs::write(d.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    fs::write(d.join("notes.md"), "# Title\n\nSome **bold** and `code`.\n\n- one\n- two\n").unwrap();
+    fs::write(d.join("data.csv"), "name,qty\n\"Smith, J\",3\n\"say \"\"hi\"\"\",4\n").unwrap();
+    fs::write(d.join("blob.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+    fs::create_dir(d.join("sub")).unwrap();
+    fs::write(d.join("sub/a.txt"), "a").unwrap();
+
+    match build_preview_content(&d.join("main.rs"), true) {
+        PreviewContent::Text { lines, truncated } => {
+            assert_eq!(lines.len(), 3);
+            assert!(!truncated);
+            assert!(!lines[0].spans.is_empty(), "Rust should be highlighted");
+            assert_eq!(lines[1].text.as_ref(), "    println!(\"hi\");");
+        }
+        _ => panic!("expected text"),
+    }
+    match build_preview_content(&d.join("notes.md"), false) {
+        PreviewContent::Markdown(b) => {
+            assert!(matches!(&b[0], MdBlock::Heading(1, t) if t.text == "Title"));
+            assert!(matches!(&b[1], MdBlock::Para(t) if t.text == "Some bold and code." && t.spans.len() == 2));
+            assert!(b.iter().filter(|x| matches!(x, MdBlock::Item(..))).count() == 2);
+        }
+        _ => panic!("expected markdown"),
+    }
+    match build_preview_content(&d.join("data.csv"), false) {
+        PreviewContent::Table { rows, .. } => {
+            assert_eq!(rows[1], vec!["Smith, J".to_string(), "3".to_string()]);
+            assert_eq!(rows[2][0], "say \"hi\"");
+        }
+        _ => panic!("expected table"),
+    }
+    assert!(read_text_prefix(&d.join("blob.bin")).is_none());
+    match build_preview_content(&d, false) {
+        PreviewContent::Listing { total, items, archive } => {
+            assert!(!archive);
+            assert_eq!(total, 5);
+            assert_eq!(items[0], ("sub".to_string(), true), "folders first");
+        }
+        _ => panic!("expected listing"),
+    }
+    // zip listing via zipinfo.
+    let zip = d.join("a.zip");
+    Command::new("zip").current_dir(&d).args(["-q", "-r"]).arg(&zip).arg("sub").status().unwrap();
+    match build_preview_content(&zip, false) {
+        PreviewContent::Listing { archive: true, items, .. } => {
+            assert!(items.iter().any(|(n, _)| n == "sub/a.txt"));
+        }
+        _ => panic!("expected archive listing"),
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ql_thumbnail_renders_in_process() {
+    let d = scratch("qlthumb");
+    let png = d.join("red.png");
+    image::RgbaImage::from_pixel(64, 48, image::Rgba([255, 0, 0, 255])).save(&png).unwrap();
+    let img = ql_thumbnail(&png, 512.0).expect("QuickLook thumbnail");
+    let s = img.size(0);
+    assert!(s.width.0 > 0 && s.height.0 > 0);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn pdf_meta_and_cg_render() {
+    let d = scratch("pdf");
+    let txt = d.join("doc.txt");
+    let body: String = (0..400).map(|i| format!("line {i}\n")).collect();
+    fs::write(&txt, body).unwrap();
+    let out = Command::new("/usr/sbin/cupsfilter").arg(&txt).output().unwrap();
+    let pdf = d.join("doc.pdf");
+    fs::write(&pdf, out.stdout).unwrap();
+    let meta = pdf_meta(&pdf).expect("meta");
+    assert!(meta.count >= 2, "multi-page: {}", meta.count);
+    assert!(meta.h > meta.w, "portrait page");
+    let img = render_pdf_page_cg(&pdf, 1, 700).expect("render page 2");
+    let s = img.size(0);
+    assert_eq!(s.width.0, 700);
+    assert!((s.height.0 as f64 - 700.0 * meta.h / meta.w).abs() <= 1.0);
+    assert!(render_pdf_page_cg(&pdf, meta.count + 5, 700).is_none());
+    assert_eq!(pdf_width_bucket(300.0), 700);
+    assert_eq!(pdf_width_bucket(600.0), 1400);
+    assert_eq!(pdf_width_bucket(5000.0), 2800);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn media_detection_and_details() {
+    assert_eq!(media_kind(Path::new("a/clip.MOV")), Some(true));
+    assert_eq!(media_kind(Path::new("song.m4a")), Some(false));
+    assert_eq!(media_kind(Path::new("doc.pdf")), None);
+    assert_eq!(format_duration(65.2), "1:05");
+    assert_eq!(format_duration(3725.4), "1:02:05");
+    let d = scratch("media");
+    let aiff = d.join("hello.aiff");
+    let ok = Command::new("say").arg("-o").arg(&aiff).arg("hello").status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        match build_preview_content(&aiff, false) {
+            PreviewContent::Media { video, playable, .. } => assert!(!video && playable),
+            _ => panic!("expected media"),
+        }
+    }
+    match build_preview_content(&d.join("x.mkv").tap_write(), false) {
+        PreviewContent::Media { playable, .. } => assert!(!playable),
+        _ => panic!("expected media"),
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+trait TapWrite {
+    fn tap_write(self) -> Self;
+}
+impl TapWrite for PathBuf {
+    fn tap_write(self) -> Self {
+        fs::write(&self, b"not really a video").unwrap();
+        self
+    }
+}
+
+#[test]
+fn pretty_keystroke_handles_minus() {
+    assert_eq!(pretty_keystroke("cmd--"), "⌘-");
+    assert_eq!(pretty_keystroke("cmd-shift-z"), "⌘⇧Z");
+    assert_eq!(pretty_keystroke("-"), "-");
+    assert_eq!(pretty_keystroke("f1"), "F1");
+}
+
+#[test]
+fn context_menu_root_never_moves_for_its_flyout() {
+    let item = || MenuNode::Disabled("x".into());
+    let tags = MenuNode::Sub { label: "Tags".into(), items: (0..8).map(|_| item()).collect() };
+    let mut nodes: Vec<MenuNode> = (0..10).map(|_| item()).collect();
+    nodes.push(tags);
+    nodes.push(item());
+    let win = (1100.0, 720.0);
+    // Opened near the bottom: root is clamped up by its own height only.
+    let closed = menu_layout(win, (300.0, 650.0), &nodes, None);
+    let open = menu_layout(win, (300.0, 650.0), &nodes, Some(10));
+    assert_eq!((closed.root_x, closed.root_y), (open.root_x, open.root_y), "opening the flyout moved the root");
+    let root_h = 12.0 * MENU_ROW_H + 10.0;
+    assert!(closed.root_y + root_h <= 720.0 - 8.0 + 0.01);
+    // The tall flyout slid up to fit inside the window.
+    let fly_h = 8.0 * MENU_ROW_H + 10.0;
+    let off = open.fly_off.unwrap();
+    assert!(open.root_y + off + fly_h <= 720.0 - 8.0 + 0.01);
+    assert!(off < 10.0 * MENU_ROW_H, "flyout should slide up from its parent row");
+    // Near the right edge the flyout flips to the left.
+    assert!(menu_layout(win, (1000.0, 100.0), &nodes, Some(10)).flip);
+    assert!(!menu_layout(win, (200.0, 100.0), &nodes, Some(10)).flip);
+}
+
+#[test]
+fn keymap_conflicts() {
+    let mut k = Keymap::defaults();
+    // Defaults are conflict-free (⌘A in the palette and the browser is
+    // fine: different contexts).
+    for a in KeyAction::ALL {
+        let (others, fixed) = k.conflicts(*a);
+        assert!(others.is_empty() && fixed.is_none(), "{} conflicts by default", a.key());
+    }
+    k.set(KeyAction::Duplicate, Some("cmd-c".into()));
+    assert!(k.conflicts(KeyAction::CopyFiles).0 == vec![KeyAction::Duplicate]);
+    k.set(KeyAction::GetInfo, Some("space".into()));
+    assert!(k.conflicts(KeyAction::GetInfo).1.is_some());
+}
+
+#[test]
+fn session_keys_roundtrip() {
+    for v in [ViewMode::List, ViewMode::Icons, ViewMode::Columns, ViewMode::Gallery] {
+        assert!(view_mode_from_key(view_mode_key(v)) == Some(v));
+    }
+    for k in [SortKey::None, SortKey::Name, SortKey::Kind, SortKey::Modified, SortKey::Created, SortKey::Size] {
+        assert!(sort_key_from_name(sort_key_name(k)) == Some(k));
+    }
+}
+
+/// A synthetic index rooted at `/u` (paths given relative to it).
+fn test_index(paths: &[(&str, bool)]) -> FileIndex {
+    let root = PathBuf::from("/u");
+    FileIndex {
+        entries: paths
+            .iter()
+            .map(|&(p, is_dir)| IndexEntry::new(&root, root.join(p), is_dir))
+            .collect(),
+        root,
+        partial: false,
+    }
+}
+
+/// Home-relative paths of the hits for `q`, best first.
+fn hits(index: &FileIndex, q: &str) -> Vec<String> {
+    index
+        .search(q, 10, &Frecency::default())
+        .into_iter()
+        .map(|h| h.path.strip_prefix("/u").unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn search_multi_term_any_order() {
+    let index = test_index(&[
+        ("Projects/shuffle/src/main.rs", false),
+        ("Projects/other/main.rs", false),
+        ("Projects/shuffle/README.md", false),
+    ]);
+    for q in ["main shuffle", "shuffle main", "src shuf main"] {
+        assert_eq!(hits(&index, q), vec!["Projects/shuffle/src/main.rs"], "{q}");
+    }
+}
+
+#[test]
+fn search_name_terms_outrank_path_terms() {
+    let index = test_index(&[
+        ("a/b/c/report/notes.txt", false),
+        ("deep/er/still/report.txt", false),
+    ]);
+    // "report" hits the second's basename (one tier up) despite depth.
+    assert_eq!(hits(&index, "report")[0], "deep/er/still/report.txt");
+    // A path term narrows to files under a matching folder.
+    assert_eq!(hits(&index, "report notes"), vec!["a/b/c/report/notes.txt"]);
+}
+
+#[test]
+fn search_ignores_scattered_matches() {
+    let index = test_index(&[
+        (
+            "books/(Mathematics, Finance and Risk) Mark S. Joshi - The Concepts \
+                 and Practice of Mathematical Finance (2008).pdf",
+            false,
+        ),
+        ("Documents/Projects/finder2/src/main.rs", false),
+        ("Documents/Projects/finder2/src", true),
+        ("projects", true),
+    ]);
+    assert_eq!(hits(&index, "finder2 main.rs"), vec!["Documents/Projects/finder2/src/main.rs"]);
+    // A path-shaped single term matches the path, with no typo noise.
+    assert_eq!(hits(&index, "projects/finder2/src")[0], "Documents/Projects/finder2/src");
+    // Real abbreviations still count.
+    assert_eq!(hits(&index, "fndr2")[0], "Documents/Projects/finder2/src");
+}
+
+#[test]
+fn search_fzf_operators() {
+    let index = test_index(&[
+        ("a/notes.md", false),
+        ("a/notes.txt", false),
+        ("a/old-notes.md", false),
+        ("old/todo.md", false),
+    ]);
+    let sorted = |q: &str| {
+        let mut v = hits(&index, q);
+        v.sort();
+        v
+    };
+    assert_eq!(sorted("notes !old"), vec!["a/notes.md", "a/notes.txt"]);
+    assert_eq!(sorted("^notes"), vec!["a/notes.md", "a/notes.txt"]);
+    assert_eq!(sorted("notes md$"), vec!["a/notes.md", "a/old-notes.md"]);
+    assert_eq!(hits(&index, "'d-no"), vec!["a/old-notes.md"]);
+    // Negation only: nothing to rank.
+    assert!(hits(&index, "!old").is_empty());
+}
+
+#[test]
+fn search_folds_nfd_and_nfc() {
+    let index = test_index(&[
+        ("Docs/cafe\u{301}.txt", false), // NFD, as macOS stores it
+        ("Docs/Me\u{301}xico", true),
+        ("Docs/plain.txt", false),
+    ]);
+    assert_eq!(hits(&index, "café"), vec!["Docs/cafe\u{301}.txt"]);
+    assert_eq!(hits(&index, "CAFÉ"), vec!["Docs/cafe\u{301}.txt"]);
+    assert_eq!(hits(&index, "cafe\u{301}"), vec!["Docs/cafe\u{301}.txt"]);
+    assert_eq!(hits(&index, "cafe")[0], "Docs/cafe\u{301}.txt");
+    assert_eq!(hits(&index, "méx")[0], "Docs/Me\u{301}xico");
+    assert_eq!(fold_query("Cafe\u{301}"), "café");
+}
+
+#[test]
+fn search_stem_and_exact_signals() {
+    let index = test_index(&[
+        ("x/report-final.pdf", false),
+        ("x/y/report.pdf", false),
+        ("x/reports", true),
+    ]);
+    let got = hits(&index, "report");
+    assert_eq!(got[0], "x/y/report.pdf");
+    assert!(got.iter().position(|p| p == "x/report-final.pdf").unwrap() > 0);
+    assert_eq!(hits(&index, "reports")[0], "x/reports");
+}
+
+#[test]
+fn search_typo_fallback() {
+    let index = test_index(&[
+        ("Documents", true),
+        ("Downloads", true),
+        ("Music", true),
+        ("Documents/foo/DocumentSummaryInformation", false),
+    ]);
+    assert_eq!(hits(&index, "dcouments")[0], "Documents");
+    assert_eq!(hits(&index, "dwnloads")[0], "Downloads");
+    assert_eq!(hits(&index, "musc")[0], "Music");
+}
+
+#[test]
+fn search_highlight_ranges() {
+    let index = test_index(&[("Docs/Report.pdf", false), ("Docs/Cafe\u{301}.txt", false)]);
+    let f = Frecency::default();
+    let hit = &index.search("rep", 1, &f)[0];
+    assert_eq!(hit.title_hl, vec![0..3]);
+    assert!(hit.subtitle_hl.is_empty());
+    // A path-only term lights up the folder in the full-path subtitle.
+    let hit = &index.search("docs rep", 1, &f)[0];
+    assert_eq!(hit.title_hl, vec![0..3]);
+    assert_eq!(hit.subtitle_hl, vec![3..7]); // "/u/Docs/Report.pdf"
+    // NFD: the composed match maps back over base char + combining mark.
+    let hit = &index.search("café", 1, &f)[0];
+    assert_eq!(hit.name, "Cafe\u{301}.txt");
+    assert_eq!(hit.title_hl, vec![0..6]);
+}
+
+#[test]
+fn search_frecency_breaks_near_ties() {
+    let index = test_index(&[("a/notes.txt", false), ("b/notes.txt", false)]);
+    assert_eq!(hits(&index, "notes")[0], "a/notes.txt"); // index order
+    let mut f = Frecency {
+        root: PathBuf::from("/u"),
+        ..Default::default()
+    };
+    f.folders.insert(PathBuf::from("/u/b"), 10.0);
+    let top = &index.search("notes", 2, &f)[0];
+    assert_eq!(top.path, PathBuf::from("/u/b/notes.txt"));
+    assert!(f.bias(Path::new("/u/b/notes.txt"), false) as f64 <= MAX_FRECENCY_BIAS);
+    // Never enough to lift a path-only match over a name match.
+    let index = test_index(&[("b/notes/x.txt", false), ("a/notes.txt", false)]);
+    assert_eq!(index.search("notes", 1, &f)[0].path, PathBuf::from("/u/a/notes.txt"));
+}
+
+#[test]
+fn top_k_keeps_best_deterministically() {
+    let mut t = TopK::new(3);
+    for (i, r) in [5i64, 9, 1, 9, 7, 3].into_iter().enumerate() {
+        t.push(r, 4, i);
+    }
+    assert_eq!(t.into_sorted(), vec![(9, 1), (9, 3), (7, 4)]);
+}
