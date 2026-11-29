@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="logo2%20Background%20Removed.png" width="120" alt="Folio logo" />
+<img src="icon_base.png" width="120" alt="Folio logo" />
 
 # Folio
 
