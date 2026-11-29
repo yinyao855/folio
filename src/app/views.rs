@@ -23,8 +23,9 @@ use crate::prefs::prefs;
 use crate::preview::lookup_preview;
 use crate::theme::{Theme, theme};
 use crate::ui_widgets::{
-    breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, file_row, group_header_row,
-    header_cell, icon_cell, nav_arrow, restrict_scroll_axis, static_scrollbar_thumb, tip,
+    breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, entry_opacity, file_row,
+    group_header_row, header_cell, icon_cell, nav_arrow, restrict_scroll_axis,
+    static_scrollbar_thumb, tip,
 };
 use super::Folio;
 
@@ -1292,7 +1293,10 @@ impl Folio {
             strip.push(
                 div()
                     .id(SharedString::from(format!("film:{}", target.to_string_lossy())))
-                    .when(self.is_cut_path(&target), |d| d.opacity(0.45))
+                    .when_some(
+                        entry_opacity(&entry.name, self.is_cut_path(&target), false),
+                        |d, alpha| d.opacity(alpha),
+                    )
                     .flex_none()
                     .w(px(80.0))
                     .flex()

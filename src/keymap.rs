@@ -310,8 +310,7 @@ impl KeyAction {
             KeyAction::BatchRename => Some("cmd-shift-r"),
             KeyAction::Undo => Some("cmd-z"),
             KeyAction::Redo => Some("cmd-shift-z"),
-            // gpui reports ⇧⌘. as "cmd->" (shifted punctuation keeps no ⇧).
-            KeyAction::ToggleHidden => Some("cmd->"),
+            KeyAction::ToggleHidden => Some("cmd-shift-."),
             KeyAction::Open => Some("cmd-down"),
             KeyAction::MoveToTrash => Some("cmd-backspace"),
             KeyAction::NewFolder => Some("cmd-shift-n"),
@@ -482,6 +481,16 @@ pub(crate) fn char_byte(s: &str, i: usize) -> usize {
 /// Canonical string for a keystroke, e.g. "cmd-shift-p" or "/".
 pub(crate) fn canon_keystroke(ks: &gpui::Keystroke) -> String {
     let m = &ks.modifiers;
+    // GPUI can report the shifted glyph or IME punctuation for a period shortcut.
+    let (key, shift) = if m.platform || m.control || m.alt {
+        match ks.key.as_str() {
+            ">" | "》" => (".", true),
+            "。" => (".", m.shift),
+            key => (key, m.shift),
+        }
+    } else {
+        (ks.key.as_str(), m.shift)
+    };
     let mut s = String::new();
     if m.platform {
         s.push_str("cmd-");
@@ -492,10 +501,10 @@ pub(crate) fn canon_keystroke(ks: &gpui::Keystroke) -> String {
     if m.alt {
         s.push_str("alt-");
     }
-    if m.shift {
+    if shift {
         s.push_str("shift-");
     }
-    s.push_str(&ks.key);
+    s.push_str(key);
     s
 }
 

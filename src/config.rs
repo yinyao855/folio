@@ -663,7 +663,10 @@ pub(crate) fn load_keymap() -> Keymap {
                     continue;
                 };
                 if let Some(a) = KeyAction::ALL.iter().copied().find(|a| a.key() == name.trim()) {
-                    let v = val.trim();
+                    let v = match (a, val.trim()) {
+                        (KeyAction::ToggleHidden, "cmd->" | "cmd-shift->") => "cmd-shift-.",
+                        (_, v) => v,
+                    };
                     if v.is_empty() && !versioned {
                         continue;
                     }

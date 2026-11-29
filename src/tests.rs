@@ -16,8 +16,8 @@ use crate::fs_ops::{
     sweep_stale_partials, TEST_BEFORE_DELETE, TEST_FORCE_EXDEV, TEST_NO_CLONE, TEST_TRASH,
     transfer_undo_op, TransferItem, TransferKind, trash_unchanged, tree_stamp, UndoOp, zip_command,
 };
-use crate::keymap::{KeyAction, Keymap, pretty_keystroke};
-use crate::macos::run_with_deadline;
+use crate::keymap::{canon_keystroke, KeyAction, Keymap, pretty_keystroke};
+use crate::macos::{app_icon_key, icon_key, run_with_deadline};
 use crate::model::{
     Action, BatchMode, BatchRename, ClipboardMode, ColumnWidths, Entry, FileClipboard, group_digits, group_entries_by_kind, menu_layout,
     MENU_ROW_H, MenuNode, mode_string, path_label, RowRef, SortKey, Tab, ViewMode,
@@ -35,6 +35,23 @@ use crate::templates::{
     create_custom_file, create_file_from_bytes, create_file_from_user_template, unique_template_path,
     NewFileKind,
 };
+use crate::ui_widgets::{entry_opacity, is_hidden_name};
+
+#[test]
+fn hidden_entry_opacity_distinguishes_states() {
+    assert!(is_hidden_name(".git"));
+    assert!(is_hidden_name(".DS_Store"));
+    assert!(!is_hidden_name(".."));
+    assert!(!is_hidden_name("."));
+    assert!(!is_hidden_name("README.md"));
+
+    assert_eq!(entry_opacity("README.md", false, false), None);
+    assert_eq!(entry_opacity("..", false, false), None);
+    assert_eq!(entry_opacity(".env", false, false), Some(0.58));
+    assert_eq!(entry_opacity("README.md", true, false), Some(0.45));
+    assert_eq!(entry_opacity(".env", true, false), Some(0.38));
+    assert_eq!(entry_opacity(".env", false, true), None);
+}
 
 #[test]
 fn run_with_deadline_kills_a_stalled_child() {
@@ -57,6 +74,19 @@ fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
+}
+
+#[test]
+fn app_icon_key_is_unique_per_bundle() {
+    let safari = Path::new("/Applications/Safari.app");
+    let preview = Path::new("/System/Applications/Preview.app");
+    let other_safari = Path::new("/Users/test/Applications/Safari.app");
+
+    let safari_key = app_icon_key(safari);
+    assert_eq!(safari_key, "\u{0}app:/Applications/Safari.app");
+    assert_ne!(safari_key, app_icon_key(preview));
+    assert_ne!(safari_key, app_icon_key(other_safari));
+    assert_ne!(safari_key, icon_key(safari).unwrap());
 }
 
 #[test]
@@ -1409,6 +1439,43 @@ fn pretty_keystroke_handles_minus() {
     assert_eq!(pretty_keystroke("cmd-shift-z"), "⌘⇧Z");
     assert_eq!(pretty_keystroke("-"), "-");
     assert_eq!(pretty_keystroke("f1"), "F1");
+}
+
+#[test]
+fn toggle_hidden_keystroke_normalization() {
+    let keymap = Keymap::defaults();
+    let binding = keymap.get(KeyAction::ToggleHidden).unwrap();
+    assert_eq!(binding, "cmd-shift-.");
+    assert_eq!(pretty_keystroke(binding), "⌘⇧.");
+
+    for input in [
+        "cmd-shift-.",
+        "cmd->",
+        "cmd-shift->",
+        "cmd-》",
+        "cmd-shift-》",
+        "cmd-shift-。",
+    ] {
+        let keystroke = gpui::Keystroke::parse(input).unwrap();
+        let canonical = canon_keystroke(&keystroke);
+        assert_eq!(canonical, binding, "{input}");
+        assert!(matches!(keymap.action_for(&canonical), Some(KeyAction::ToggleHidden)));
+    }
+
+    for (input, expected) in [
+        (">", ">"),
+        (".", "."),
+        ("。", "。"),
+        ("》", "》"),
+        ("shift->", "shift->"),
+        ("shift-。", "shift-。"),
+        ("cmd-。", "cmd-."),
+        ("ctrl->", "ctrl-shift-."),
+        ("alt-》", "alt-shift-."),
+    ] {
+        let keystroke = gpui::Keystroke::parse(input).unwrap();
+        assert_eq!(canon_keystroke(&keystroke), expected, "{input}");
+    }
 }
 
 #[test]

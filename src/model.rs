@@ -234,6 +234,7 @@ pub(crate) enum MenuNode {
         label: String,
         /// Right-aligned dim hint — only FIXED shortcuts ("⌫", "␣", "↩").
         hint: Option<&'static str>,
+        icon_app: Option<PathBuf>,
         /// Leading color dot (Finder tag colors).
         dot: Option<u32>,
         /// Leading ✓ (e.g. the item is already in that group).
@@ -310,11 +311,24 @@ pub(crate) fn mi(
     MenuNode::Item {
         label: label.into(),
         hint: None,
+        icon_app: None,
         dot: None,
         checked: false,
         danger: false,
         on: Rc::new(on),
     }
+}
+
+pub(crate) fn mi_app_icon(
+    label: impl Into<String>,
+    app: PathBuf,
+    on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
+) -> MenuNode {
+    let mut node = mi(label, on);
+    if let MenuNode::Item { icon_app, .. } = &mut node {
+        *icon_app = Some(app);
+    }
+    node
 }
 
 /// The fixed-key hint for Rename in menus: ↩, unless Return is set to open
@@ -329,8 +343,8 @@ pub(crate) fn mi_hint(
     on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
-        MenuNode::Item { label, dot, checked, danger, on, .. } => {
-            MenuNode::Item { label, hint: Some(hint), dot, checked, danger, on }
+        MenuNode::Item { label, icon_app, dot, checked, danger, on, .. } => {
+            MenuNode::Item { label, hint: Some(hint), icon_app, dot, checked, danger, on }
         }
         other => other,
     }
@@ -342,8 +356,8 @@ pub(crate) fn mi_danger(
     on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
-        MenuNode::Item { label, dot, checked, on, .. } => {
-            MenuNode::Item { label, hint, dot, checked, danger: true, on }
+        MenuNode::Item { label, icon_app, dot, checked, on, .. } => {
+            MenuNode::Item { label, hint, icon_app, dot, checked, danger: true, on }
         }
         other => other,
     }
@@ -355,8 +369,8 @@ pub(crate) fn mi_dot(
     on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
-        MenuNode::Item { label, hint, checked, danger, on, .. } => {
-            MenuNode::Item { label, hint, dot: Some(dot), checked, danger, on }
+        MenuNode::Item { label, hint, icon_app, checked, danger, on, .. } => {
+            MenuNode::Item { label, hint, icon_app, dot: Some(dot), checked, danger, on }
         }
         other => other,
     }
@@ -368,8 +382,8 @@ pub(crate) fn mi_check(
     on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
-        MenuNode::Item { label, hint, dot, danger, on, .. } => {
-            MenuNode::Item { label, hint, dot, checked, danger, on }
+        MenuNode::Item { label, hint, icon_app, dot, danger, on, .. } => {
+            MenuNode::Item { label, hint, icon_app, dot, checked, danger, on }
         }
         other => other,
     }

@@ -534,6 +534,31 @@ pub(crate) fn empty_hint(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
+/// Whether an entry name represents a hidden dotfile or dotfolder (excluding `.` and `..`).
+pub(crate) fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.') && name != "." && name != ".."
+}
+
+/// Visual opacity for an item row or cell.
+/// - Active inline rename stays at full opacity (`None`) for readability.
+/// - Cut and hidden: `Some(0.38)`
+/// - Cut: `Some(0.45)`
+/// - Hidden: `Some(0.58)`
+/// - Normal item (including `..`): `None`
+pub(crate) fn entry_opacity(name: &str, is_cut: bool, renaming: bool) -> Option<f32> {
+    if renaming {
+        None
+    } else if is_cut && is_hidden_name(name) {
+        Some(0.38)
+    } else if is_cut {
+        Some(0.45)
+    } else if is_hidden_name(name) {
+        Some(0.58)
+    } else {
+        None
+    }
+}
+
 /// One clickable listing row in the main pane: icon · name · kind · date · size.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn file_row(
@@ -629,7 +654,10 @@ pub(crate) fn file_row(
 
     div()
         .id(("row", key))
-        .when(is_cut, |d| d.opacity(0.45))
+        .when_some(
+            entry_opacity(name, is_cut, rename_text.is_some()),
+            |d, alpha| d.opacity(alpha),
+        )
         .flex()
         .items_center()
         .px_3()
@@ -737,7 +765,9 @@ pub(crate) fn icon_cell(
     let hover_t = target.clone();
     let mut cell = div()
         .id(SharedString::from(format!("cell:{}", target.to_string_lossy())))
-        .when(is_cut, |d| d.opacity(0.45))
+        .when_some(entry_opacity(&name, is_cut, false), |d, alpha| {
+            d.opacity(alpha)
+        })
         .flex_none()
         .w(px(cell_w))
         .flex()
@@ -834,7 +864,9 @@ pub(crate) fn column_row(
     let ctx_t = target.clone();
     div()
         .id(SharedString::from(format!("colrow:{col_index}:{}", target.to_string_lossy())))
-        .when(is_cut, |d| d.opacity(0.45))
+        .when_some(entry_opacity(name, is_cut, false), |d, alpha| {
+            d.opacity(alpha)
+        })
         .flex()
         .items_center()
         .gap_2()

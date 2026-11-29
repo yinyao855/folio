@@ -1,24 +1,26 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use gpui::{
-    anchored, AnyElement, App, ClickEvent, ClipboardItem, Context, div, FontWeight, MouseButton,
-    point, prelude::*, px, rgb, rgba, ScrollHandle, Window,
+    anchored, AnyElement, App, ClickEvent, ClipboardItem, Context, div, FontWeight, ImageSource,
+    img, MouseButton, point, prelude::*, px, rgb, rgba, ScrollHandle, Window,
 };
 
 use crate::i18n;
 use crate::fs_ops::{archive_suffix, is_image, is_pdf};
 use crate::keymap::{KeyAction, keymap, pretty_keystroke};
 use crate::macos::{
-    apps_for_file, cloud_kind, cloud_provider_name, cloudctl_path, collect_cloud_files,
-    discover_script_actions, installed_terminals, ns_view_ptr,
-    pasteboard_file_paths, quick_look_paths, removebg_path, script_action_applies, ScriptAction,
-    show_share_picker,
+    apps_for_file, cloud_kind, cloud_provider_name, cloudctl_path, collect_cloud_files, decode_icon,
+    discover_script_actions, has_app_icon_cached, icon_tiff, installed_terminals, lookup_app_icon,
+    ns_view_ptr, pasteboard_file_paths, quick_look_paths, removebg_path, script_action_applies,
+    show_share_picker, store_app_icon, ScriptAction,
 };
 use crate::model::{
-    ClipboardMode, CloudKind, ContextMenu, menu_layout, MENU_ROW_H, MenuNode, mi, mi_check, mi_danger, mi_dot,
-    mi_hint, path_label, push_menu_sep, rename_hint, SortKey, step_menu_sel, ViewMode,
+    ClipboardMode, CloudKind, ContextMenu, menu_layout, MENU_ROW_H, MenuNode, mi, mi_app_icon,
+    mi_check, mi_danger, mi_dot, mi_hint, path_label, push_menu_sep, rename_hint, SortKey,
+    step_menu_sel, ViewMode,
 };
 use crate::prefs::prefs;
 use crate::templates::{discover_user_templates, ensure_user_templates_dir, NewFileKind};
@@ -43,6 +45,7 @@ impl Folio {
         } else {
             self.menu_nodes_root(pane, target.clone())
         };
+        Self::prewarm_menu_app_icons(&nodes, cx);
         self.context_menu = Some(ContextMenu {
             x,
             y,
@@ -54,6 +57,45 @@ impl Folio {
             sel_sub: None,
         });
         cx.notify();
+    }
+
+    fn prewarm_menu_app_icons(nodes: &[MenuNode], cx: &mut Context<Self>) {
+        fn collect_apps<'a>(nodes: &'a [MenuNode], apps: &mut HashSet<&'a Path>) {
+            for node in nodes {
+                match node {
+                    MenuNode::Item { icon_app: Some(app), .. } => {
+                        apps.insert(app.as_path());
+                    }
+                    MenuNode::Sub { items, .. } => collect_apps(items, apps),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut apps = HashSet::new();
+        collect_apps(nodes, &mut apps);
+        // Fetch with AppKit on the main thread before decoding the batch.
+        let jobs: Vec<_> = apps
+            .into_iter()
+            .filter(|app| !has_app_icon_cached(app))
+            .map(|app| (app.to_path_buf(), icon_tiff(app)))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+
+        let decoded = cx.background_spawn(async move {
+            jobs.into_iter()
+                .map(|(app, tiff)| (app, tiff.and_then(|tiff| decode_icon(&tiff))))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            for (app, icon) in decoded.await {
+                store_app_icon(&app, icon);
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -630,20 +672,20 @@ impl Folio {
                 push_menu_sep(&mut nodes);
             }
         }
+        nodes.push(mi_hint(i18n::s().new_folder, "⇧⌘N", move |this, window, cx| {
+            this.close_context_menu(cx);
+            this.new_folder(pane, window, cx);
+        }));
         nodes.push(MenuNode::Sub {
-            label: i18n::s().new_menu.into(),
-            items: self.new_item_nodes(pane),
+            label: i18n::s().new_file.into(),
+            items: self.new_file_nodes(pane),
         });
         nodes
     }
 
-    fn new_item_nodes(&self, pane: usize) -> Vec<MenuNode> {
+    fn new_file_nodes(&self, pane: usize) -> Vec<MenuNode> {
         let s = i18n::s();
-        let mut nodes = vec![mi_hint(s.new_folder_item, "⇧⌘N", move |this, window, cx| {
-            this.close_context_menu(cx);
-            this.new_folder(pane, window, cx);
-        }), MenuNode::Sep];
-        nodes.extend(NewFileKind::ALL.map(|kind| {
+        let mut nodes = Vec::from(NewFileKind::ALL.map(|kind| {
             let label = format!("{} (.{})", kind.label(), kind.ext());
             mi(label, move |this, window, cx| {
                 this.close_context_menu(cx);
@@ -737,9 +779,13 @@ impl Folio {
         apps.into_iter()
             .map(|(name, app, is_default)| {
                 let p = path.to_path_buf();
-                mi(i18n::fmt_open_with_default(&name, is_default), move |this, _, cx| {
-                    this.open_with(&app, &p, cx);
-                })
+                mi_app_icon(
+                    i18n::fmt_open_with_default(&name, is_default),
+                    app.clone(),
+                    move |this, _, cx| {
+                        this.open_with(&app, &p, cx);
+                    },
+                )
             })
             .collect()
     }
@@ -892,7 +938,7 @@ impl Folio {
                 .text_color(rgb(t.text_dim))
                 .child(text.clone())
                 .into_any_element(),
-            MenuNode::Item { label, hint, dot, checked, danger, .. } => {
+            MenuNode::Item { label, hint, icon_app, dot, checked, danger, .. } => {
                 let mut row = div()
                     .id(("cmrow", idx))
                     .h(px(MENU_ROW_H))
@@ -916,6 +962,17 @@ impl Folio {
                     }));
                 if selected {
                     row = row.bg(rgb(t.selected));
+                }
+                if let Some(app) = icon_app {
+                    let icon = match lookup_app_icon(app) {
+                        Some(handle) => img(ImageSource::Render(handle))
+                            .flex_none()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .into_any_element(),
+                        None => div().flex_none().w(px(16.0)).h(px(16.0)).into_any_element(),
+                    };
+                    row = row.child(icon);
                 }
                 if let Some(c) = *dot {
                     row = row.child(div().flex_none().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(c)));

@@ -64,6 +64,7 @@ pub(crate) struct Folio {
     pub(crate) panes: Vec<Pane>,
     active_pane: usize,
     last_folders_first: bool,
+    last_show_hidden: bool,
     /// Left pane's width fraction when two panes are shown (0.2..0.8).
     split_ratio: f32,
     /// In-progress divider drag: (cursor x at grab, split_ratio at grab).
@@ -273,6 +274,10 @@ impl Folio {
                     }
                 }
                 resort_column_cache(p.folders_first);
+            }
+            if this.last_show_hidden != p.show_hidden {
+                this.last_show_hidden = p.show_hidden;
+                this.refresh_all_panes(cx);
             }
             cx.notify();
         })
@@ -512,6 +517,7 @@ impl Folio {
             panes: vec![Pane::new(dir)],
             active_pane: 0,
             last_folders_first: prefs().folders_first,
+            last_show_hidden: prefs().show_hidden,
             split_ratio: 0.5,
             divider_drag: None,
             split_epoch: 0,

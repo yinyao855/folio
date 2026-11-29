@@ -759,6 +759,7 @@ impl Folio {
                 let mut np = prefs();
                 np.show_hidden = !np.show_hidden;
                 let shown = np.show_hidden;
+                self.last_show_hidden = shown;
                 apply_prefs(np, cx);
                 self.refresh_all_panes(cx);
                 self.set_notice(if shown { i18n::s().showing_hidden } else { i18n::s().hiding_hidden }.into(), cx);

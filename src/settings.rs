@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 
@@ -55,6 +56,10 @@ pub(crate) struct Settings {
     opacity_edit: Option<String>,
     /// Why making Folio the default folder app failed (shown under its toggle).
     folder_app_error: Option<String>,
+}
+
+thread_local! {
+    static SETTINGS_WINDOW: RefCell<Option<gpui::WindowHandle<Settings>>> = const { RefCell::new(None) };
 }
 
 /// Section names shown as nested rail items for a settings tab (and the order
@@ -739,6 +744,19 @@ impl Settings {
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut np = prefs();
                             np.show_parent = !np.show_parent;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row(
+                        "tg-show-hidden",
+                        i18n::s().show_hidden_files,
+                        i18n::s().show_hidden_files_desc,
+                        p.show_hidden,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.show_hidden = !np.show_hidden;
                             apply_prefs(np, cx);
                             cx.notify();
                         }),
@@ -2188,13 +2206,28 @@ pub(crate) fn open_settings(cx: &mut App) {
             return;
         }
     }
-    open_settings_window(cx);
+    // The native menu action can arrive while the Settings window is on GPUI's update stack.
+    cx.defer(open_settings_window);
 }
 
 /// Open the Settings window (shared by the menu action and the palette).
 pub(crate) fn open_settings_window(cx: &mut App) {
+    let existing = SETTINGS_WINDOW.with(|slot| *slot.borrow());
+    if let Some(handle) = existing {
+        let updated = handle.update(cx, |view, window, cx| {
+            window.activate_window();
+            window.focus(&view.focus);
+            cx.notify();
+        });
+        if updated.is_ok() {
+            cx.activate(true);
+            return;
+        }
+        SETTINGS_WINDOW.with(|slot| *slot.borrow_mut() = None);
+    }
+
     let bounds = Bounds::centered(None, size(px(760.0), px(560.0)), cx);
-    cx.open_window(
+    if let Ok(handle) = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -2211,7 +2244,8 @@ pub(crate) fn open_settings_window(cx: &mut App) {
             window.focus(&view.read(cx).focus);
             view
         },
-    )
-    .ok();
+    ) {
+        SETTINGS_WINDOW.with(|slot| *slot.borrow_mut() = Some(handle));
+    }
     cx.activate(true);
 }

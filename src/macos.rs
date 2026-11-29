@@ -634,8 +634,8 @@ pub(crate) fn icon_element_sized(path: &Path, is_dir: bool, size: f32) -> AnyEle
 }
 
 thread_local! {
-    // Cache macOS icons by lowercase extension so we hit AppKit once per type,
-    // not once per file. `None` records "couldn't build one" to avoid retrying.
+    // File icons are keyed by lowercase extension, app icons by bundle path.
+    // `None` records "couldn't build one" to avoid retrying.
     pub(crate) static ICON_CACHE: RefCell<HashMap<String, Option<Arc<RenderImage>>>> =
         RefCell::new(HashMap::new());
 }
@@ -655,6 +655,22 @@ pub(crate) fn icon_key(path: &Path) -> Option<String> {
 /// Read a previously-built icon from the cache by its key. Never builds.
 fn lookup_cached(key: &str) -> Option<Arc<RenderImage>> {
     ICON_CACHE.with(|cache| cache.borrow().get(key).cloned().flatten())
+}
+
+pub(crate) fn app_icon_key(app: &Path) -> String {
+    format!("\u{0}app:{}", app.to_string_lossy())
+}
+
+pub(crate) fn lookup_app_icon(app: &Path) -> Option<Arc<RenderImage>> {
+    lookup_cached(&app_icon_key(app))
+}
+
+pub(crate) fn has_app_icon_cached(app: &Path) -> bool {
+    ICON_CACHE.with(|cache| cache.borrow().contains_key(&app_icon_key(app)))
+}
+
+pub(crate) fn store_app_icon(app: &Path, icon: Option<Arc<RenderImage>>) {
+    ICON_CACHE.with(|cache| cache.borrow_mut().insert(app_icon_key(app), icon));
 }
 
 /// Read a previously-built file icon from the cache (keyed by extension). Never
