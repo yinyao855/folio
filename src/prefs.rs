@@ -62,6 +62,8 @@ pub(crate) struct Prefs {
     /// "Group by Kind" in the List view (sections per kind). Global: applies to
     /// every tab and pane, and survives restarts.
     pub(crate) group_by_kind: bool,
+    /// Keep folders above files when sorting a listing.
+    pub(crate) folders_first: bool,
 }
 
 impl Default for Prefs {
@@ -89,6 +91,7 @@ impl Default for Prefs {
             double_click_folders: false,
             enter_opens: false,
             group_by_kind: false,
+            folders_first: true,
         }
     }
 }
@@ -121,6 +124,7 @@ thread_local! {
         double_click_folders: false,
         enter_opens: false,
         group_by_kind: false,
+        folders_first: true,
     }) };
 }
 

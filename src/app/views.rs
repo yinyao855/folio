@@ -25,10 +25,10 @@ use crate::ui_widgets::{
     breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, file_row, group_header_row,
     header_cell, icon_cell, nav_arrow, restrict_scroll_axis, static_scrollbar_thumb, tip,
 };
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     /// A floating, draggable scrollbar thumb sized/positioned from the list's
     /// scroll state. Returns `None` when the content fits (or isn't measured yet).

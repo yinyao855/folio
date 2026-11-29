@@ -51,7 +51,7 @@ pub(crate) struct Settings {
     /// In-progress typed entry for the search-window opacity (the digits shown
     /// while the value field is focused). `None` when not editing.
     opacity_edit: Option<String>,
-    /// Why making Shuffle the default folder app failed (shown under its toggle).
+    /// Why making Folio the default folder app failed (shown under its toggle).
     folder_app_error: Option<String>,
 }
 
@@ -705,6 +705,19 @@ impl Settings {
                     )
                     .into_any_element(),
                     toggle_row(
+                        "tg-folders-first",
+                        "Keep folders on top",
+                        "Always sort folders before files regardless of sort column or direction.",
+                        p.folders_first,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.folders_first = !np.folders_first;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row(
                         "tg-double-click-folders",
                         "Double-click to open folders",
                         "A single click only selects a folder; double-click opens it, like Finder. Off by default (a single click opens).",
@@ -732,9 +745,9 @@ impl Settings {
                     .into_any_element(),
                     toggle_row(
                         "tg-default-folder-app",
-                        "Open folders in Shuffle",
+                        "Open folders in Folio",
                         &match &self.folder_app_error {
-                            None => "Make Shuffle the default app for folders, so \u{201c}open .\u{201d} in Terminal and folders opened from other apps show up here instead of Finder. Finder itself keeps working. Turn off to hand folders back to Finder.".to_string(),
+                            None => "Make Folio the default app for folders, so \u{201c}open .\u{201d} in Terminal and folders opened from other apps show up here instead of Finder. Finder itself keeps working. Turn off to hand folders back to Finder.".to_string(),
                             Some(e) => format!("\u{26a0} Couldn\u{2019}t change the default folder app: {e}"),
                         },
                         default_folder_app_cached(),
@@ -1060,7 +1073,7 @@ impl Settings {
                                 // time so "which build am I actually running?"
                                 // is answerable from Settings. "dev" when built
                                 // without the stamp.
-                                option_env!("SHUFFLE_BUILD_SHA").unwrap_or("dev")
+                                option_env!("FOLIO_BUILD_SHA").unwrap_or("dev")
                             )),
                     )
                     .child(div().text_xs().text_color(rgb(t.text_muted)).child(
@@ -1430,7 +1443,7 @@ impl Settings {
         vec![
             settings_header(
                 "Customization",
-                "Make Shuffle yours \u{2014} palette, menus, and app icon.",
+                "Make Folio yours \u{2014} palette, menus, and app icon.",
             )
             .into_any_element(),
             settings_section(

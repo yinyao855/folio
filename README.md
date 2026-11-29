@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="logo2%20Background%20Removed.png" width="120" alt="Shuffle logo" />
+<img src="logo2%20Background%20Removed.png" width="120" alt="Folio logo" />
 
-# Shuffle
+# Folio
 
 **A modern file explorer for macOS, built for speed.**
 
@@ -13,12 +13,12 @@ and a deep set of power user features and customization.
 </div>
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Shuffle in split view: a project folder in the list view on the left, a Pictures folder in the icon view on the right" width="900" />
+  <img src="docs/screenshot.png" alt="Folio in split view: a project folder in the list view on the left, a Pictures folder in the icon view on the right" width="900" />
 </p>
 
 ## Philosophy
 
-macOS file managers are either too limited or too slow. Shuffle is a single,
+macOS file managers are either too limited or too slow. Folio is a single,
 small, native app that stays instant no matter how big the directory or how fast
 you move, and gives power users real tools instead of getting in the way.
 
@@ -52,13 +52,12 @@ and are off by default.
 
 ## Install
 
-Download `Shuffle.dmg` from the
-[latest release](https://github.com/WizenPainter/shuffle/releases/latest) and
-drag Shuffle to Applications. It's notarized by Apple and updates itself from
-inside the app.
+Build Folio using the [steps below](#building-from-source).
 
-Or with [Homebrew](https://brew.sh), via a community-maintained tap
-(thanks [@ConfusedG33K](https://github.com/ConfusedG33K)):
+The upstream Shuffle project has
+[GitHub releases](https://github.com/WizenPainter/shuffle/releases/latest)
+and a community-maintained [Homebrew](https://brew.sh) tap from
+[@ConfusedG33K](https://github.com/ConfusedG33K).
 
 ```sh
 brew install --cask ConfusedG33K/tap/shuffle
@@ -80,7 +79,7 @@ xcodebuild -downloadComponent MetalToolchain
 
 cargo run                 # debug
 cargo build --release     # optimized
-./make_app.sh && open ./Shuffle.app   # packaged .app bundle
+./make_app.sh && open ./Folio.app   # packaged .app bundle
 ```
 
 ## Keyboard shortcuts

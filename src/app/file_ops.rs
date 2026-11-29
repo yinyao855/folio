@@ -36,10 +36,10 @@ use crate::preview::{gather_info, INFO_CACHE, PREVIEW_CACHE};
 use crate::sftp::{sftp_delete, sftp_rename};
 use crate::theme::theme;
 use crate::ui_widgets::modal_backdrop;
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     pub(super) fn new_folder(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab(pane).remote.is_some() {
@@ -505,7 +505,7 @@ impl Shuffle {
         // can't trip over each other.
         let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         for (i, (from, to)) in moves.iter().enumerate() {
-            let tmp = from.with_file_name(format!(".shuffle-rename-{}-{i}", std::process::id()));
+            let tmp = from.with_file_name(format!(".folio-rename-{}-{i}", std::process::id()));
             if rename_excl(from, &tmp).is_ok() {
                 staged.push((from.clone(), tmp, to.clone()));
             }
@@ -1363,7 +1363,7 @@ impl Shuffle {
     }
 
     /// Run a user script action on `targets`, off the UI thread. The paths are
-    /// passed as arguments and as `$SHUFFLE_PATHS`; `$SHUFFLE_DIR` is the pane's
+    /// passed as arguments and as `$FOLIO_PATHS`; `$FOLIO_DIR` is the pane's
     /// folder (also the working directory). Refreshes the pane when it finishes
     /// (the script may have created/renamed/deleted files).
     pub(super) fn run_script_action(
@@ -1385,8 +1385,8 @@ impl Shuffle {
                 let _ = Command::new(&script)
                     .args(&targets)
                     .current_dir(&d)
-                    .env("SHUFFLE_DIR", &d)
-                    .env("SHUFFLE_PATHS", &paths_env)
+                    .env("FOLIO_DIR", &d)
+                    .env("FOLIO_PATHS", &paths_env)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();

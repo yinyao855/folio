@@ -1,8 +1,8 @@
 [package]
-name = "shuffle"
+name = "folio"
 version = "0.5.3"
 edition = "2021"
-description = "Shuffle — a fast, snappy file manager for Apple Silicon Macs"
+description = "Folio — a fast, snappy file manager for macOS"
 publish = false
 
 [dependencies]

@@ -19,10 +19,10 @@ use crate::macos::ensure_dynamic_sidebar_icons;
 use crate::model::{Entry, expand_path, SortKey, ViewMode};
 use crate::prefs::{apply_prefs, prefs};
 use crate::sftp::{sftp_batch, sftp_list, sftp_mkdir, sftp_touch, sftp_upload};
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     /// Re-read a pane's current directory contents (after a create/trash).
     pub(super) fn refresh_pane(&mut self, pane: usize, cx: &mut Context<Self>) {

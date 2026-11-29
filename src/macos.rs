@@ -144,7 +144,7 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 // ----- user shell-script actions (the "Scripts" extension point) -----
 
 /// A user-provided shell-script action discovered in the Scripts folder. The
-/// user drops an executable script there; Shuffle offers it in the right-click
+/// user drops an executable script there; Folio offers it in the right-click
 /// menu for matching items and runs it with the selected paths as arguments.
 pub(crate) struct ScriptAction {
     pub(crate) name: String,
@@ -154,7 +154,7 @@ pub(crate) struct ScriptAction {
     pub(crate) types: Vec<String>,
 }
 
-/// The folder scripts live in: `…/Application Support/Shuffle/actions`.
+/// The folder scripts live in: `…/Application Support/Folio/actions`.
 fn script_actions_dir() -> Option<PathBuf> {
     config_dir().map(|d| d.join("actions"))
 }
@@ -168,9 +168,9 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Match a `@shuffle.KEY: value` metadata line (case-insensitive key).
+/// Match a `@folio.KEY: value` metadata line (case-insensitive key).
 fn script_header_value(line: &str, key: &str) -> Option<String> {
-    let prefix = format!("@shuffle.{key}:");
+    let prefix = format!("@folio.{key}:");
     line.to_lowercase()
         .starts_with(&prefix)
         .then(|| line[prefix.len()..].trim().to_string())
@@ -260,17 +260,17 @@ pub(crate) fn ensure_scripts_dir() -> Option<PathBuf> {
     let fresh = !dir.exists();
     fs::create_dir_all(&dir).ok()?;
     if fresh {
-        let readme = r#"# Shuffle — Script Actions
+        let readme = r#"# Folio — Script Actions
 
-Drop an **executable** script in this folder and Shuffle shows it in the
+Drop an **executable** script in this folder and Folio shows it in the
 right-click menu for matching items. The selected paths are passed as arguments
-(`"$@"`), and also as `$SHUFFLE_PATHS` (newline-separated) with `$SHUFFLE_DIR`
+(`"$@"`), and also as `$FOLIO_PATHS` (newline-separated) with `$FOLIO_DIR`
 set to the current folder.
 
 Add an optional metadata header (any comment style) to control how it appears:
 
-    # @shuffle.name: Optimize Image
-    # @shuffle.types: png,jpg,jpeg      # extensions, or: image video audio pdf
+    # @folio.name: Optimize Image
+    # @folio.types: png,jpg,jpeg      # extensions, or: image video audio pdf
     #                                   # doc archive code app folder file any
 
 - No `name` → the file's name is used.
@@ -281,8 +281,8 @@ Turn the feature on in Settings → Script Actions.
 "#;
         let _ = fs::write(dir.join("README.md"), readme);
 
-        let copy_path = "#!/bin/bash\n# @shuffle.name: Copy Path\n# @shuffle.types: any\nprintf '%s' \"$1\" | pbcopy\n";
-        let open_term = "#!/bin/bash\n# @shuffle.name: Open in Terminal\n# @shuffle.types: folder\nopen -a Terminal \"$1\"\n";
+        let copy_path = "#!/bin/bash\n# @folio.name: Copy Path\n# @folio.types: any\nprintf '%s' \"$1\" | pbcopy\n";
+        let open_term = "#!/bin/bash\n# @folio.name: Open in Terminal\n# @folio.types: folder\nopen -a Terminal \"$1\"\n";
         for (fname, body) in [("Copy Path.sh", copy_path), ("Open in Terminal.sh", open_term)] {
             let p = dir.join(fname);
             if fs::write(&p, body).is_ok() {
@@ -421,10 +421,10 @@ pub(crate) fn cloud_kind(path: &Path) -> Option<CloudKind> {
 }
 
 /// Whether `path` is an online-only cloud placeholder (kernel `SF_DATALESS`).
-/// Whether marquee debug logging is on (`SHUFFLE_MARQUEE_LOG=1`).
+/// Whether marquee debug logging is on (`FOLIO_MARQUEE_LOG=1`).
 pub(crate) fn mq_log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SHUFFLE_MARQUEE_LOG").is_some())
+    *ON.get_or_init(|| std::env::var_os("FOLIO_MARQUEE_LOG").is_some())
 }
 
 pub(crate) fn is_dataless(path: &Path) -> bool {
@@ -926,7 +926,7 @@ define_class!(
     // A minimal NSDraggingSource: it only needs to say the drag is a "copy".
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "ShuffleDragSource"]
+    #[name = "FolioDragSource"]
     struct DragSource;
 
     unsafe impl NSObjectProtocol for DragSource {}
@@ -1054,7 +1054,7 @@ pub(crate) fn show_share_picker(view_ptr: *mut std::ffi::c_void, at: (f32, f32),
 
 /// Start a native macOS drag session carrying `paths` as file URLs. macOS then
 /// drives the drag through the normal run loop; dropping on another app copies
-/// the files there, and dropping back on Shuffle arrives as an external-file
+/// the files there, and dropping back on Folio arrives as an external-file
 /// drop (handled by our `ExternalPaths` drop targets).
 pub(crate) fn start_os_file_drag(view_ptr: *mut std::ffi::c_void, paths: &[PathBuf]) {
     use objc2::rc::Retained;

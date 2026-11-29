@@ -5,7 +5,7 @@ name: Release
 # attestation cryptographically ties the exact DMG bytes to this commit and this
 # workflow run, so anyone can verify a download was built from this source:
 #
-#   gh attestation verify Shuffle.dmg -R WizenPainter/shuffle
+#   gh attestation verify Folio.dmg -R OWNER/REPO
 #
 # To cut a release: bump `version` in Cargo.toml, commit + push, then push a tag:
 #   git tag v0.3.3 && git push origin v0.3.3
@@ -86,31 +86,31 @@ jobs:
         id: build
         env:
           # make_app.sh ad-hoc signs; make_dmg.sh re-signs with the Developer ID.
-          SHUFFLE_DEVID: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          SHUFFLE_NOTARY_PROFILE: ""  # no stored profile in CI — use creds below
-          SHUFFLE_NOTARY_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
-          SHUFFLE_NOTARY_ISSUER: ${{ secrets.AC_API_ISSUER_ID }}
+          FOLIO_DEVID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          FOLIO_NOTARY_PROFILE: ""  # no stored profile in CI — use creds below
+          FOLIO_NOTARY_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
+          FOLIO_NOTARY_ISSUER: ${{ secrets.AC_API_ISSUER_ID }}
           AC_API_KEY_P8_BASE64: ${{ secrets.AC_API_KEY_P8_BASE64 }}
-          SHUFFLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
-          SHUFFLE_NOTARY_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          SHUFFLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          FOLIO_NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
+          FOLIO_NOTARY_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          FOLIO_NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           # Materialize the API key (.p8) if that path is configured.
           if [ -n "${AC_API_KEY_P8_BASE64:-}" ]; then
             echo "$AC_API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/ac_key.p8"
-            export SHUFFLE_NOTARY_KEY="$RUNNER_TEMP/ac_key.p8"
+            export FOLIO_NOTARY_KEY="$RUNNER_TEMP/ac_key.p8"
           fi
 
           # Settings shows "Version X (sha)" — bake the commit into the binary.
-          export SHUFFLE_BUILD_SHA="$(git rev-parse --short HEAD)"
+          export FOLIO_BUILD_SHA="$(git rev-parse --short HEAD)"
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
-          SHUFFLE_SIGN_ID="__force_adhoc__" ./make_app.sh
+          FOLIO_SIGN_ID="__force_adhoc__" ./make_app.sh
           ./make_dmg.sh
 
           VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          cp "Shuffle-$VERSION.dmg" "Shuffle.dmg"   # stable name for the website/updater
+          cp "Folio-$VERSION.dmg" "Folio.dmg"   # stable name for Folio downloads
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
           rm -f "$RUNNER_TEMP/ac_key.p8"
@@ -124,13 +124,13 @@ jobs:
 
       # This is the crux: GitHub attests that THIS workflow run (tied to this
       # commit) produced these exact DMG bytes. Verifiable with:
-      #   gh attestation verify Shuffle.dmg -R WizenPainter/shuffle
+      #   gh attestation verify Folio.dmg -R OWNER/REPO
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            Shuffle-${{ steps.build.outputs.version }}.dmg
-            Shuffle.dmg
+            Folio-${{ steps.build.outputs.version }}.dmg
+            Folio.dmg
 
       - name: Publish GitHub release
         env:
@@ -138,13 +138,13 @@ jobs:
           VERSION: ${{ steps.build.outputs.version }}
         run: |
           set -euo pipefail
-          NOTES="Shuffle $VERSION. Verify this download's build provenance: \`gh attestation verify Shuffle.dmg -R ${{ github.repository }}\`"
+          NOTES="Folio $VERSION. Verify this download's build provenance: \`gh attestation verify Folio.dmg -R ${{ github.repository }}\`"
           if gh release view "v$VERSION" >/dev/null 2>&1; then
-            gh release upload "v$VERSION" "Shuffle-$VERSION.dmg" "Shuffle.dmg" --clobber
+            gh release upload "v$VERSION" "Folio-$VERSION.dmg" "Folio.dmg" --clobber
             gh release edit "v$VERSION" --notes "$NOTES" --latest
           else
-            gh release create "v$VERSION" "Shuffle-$VERSION.dmg" "Shuffle.dmg" \
-              --title "Shuffle $VERSION" --notes "$NOTES" --latest
+            gh release create "v$VERSION" "Folio-$VERSION.dmg" "Folio.dmg" \
+              --title "Folio $VERSION" --notes "$NOTES" --latest
           fi
 
       - name: Clean up keychain

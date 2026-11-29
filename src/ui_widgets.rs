@@ -9,7 +9,7 @@ use gpui::{
     ExternalPaths, MouseButton, MouseDownEvent, prelude::*, px, rgb, rgba, SharedString, Window,
 };
 
-use crate::app::Shuffle;
+use crate::app::Folio;
 use crate::fs_listing::cached_is_dir;
 use crate::keymap::char_byte;
 use crate::macos::{icon_element, icon_element_sized, sidebar_icon};
@@ -34,7 +34,7 @@ pub(crate) fn header_cell(
     align_right: bool,
     cur_key: SortKey,
     cur_asc: bool,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
 ) -> impl IntoElement {
     let active = cur_key == sort;
     let arrow = if active {
@@ -93,7 +93,7 @@ pub(crate) fn header_cell(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_nav(
     items: &mut Vec<AnyElement>,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
     key: &mut usize,
     label: String,
     icon_key: String,
@@ -132,7 +132,7 @@ pub(crate) fn push_nav(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_volume_nav(
     items: &mut Vec<AnyElement>,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
     key: &mut usize,
     label: String,
     target: PathBuf,
@@ -188,7 +188,7 @@ pub(crate) fn push_volume_nav(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_bookmark_nav(
     items: &mut Vec<AnyElement>,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
     key: &mut usize,
     index: usize,
     target: PathBuf,
@@ -248,7 +248,7 @@ pub(crate) fn push_bookmark_nav(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_group_member(
     items: &mut Vec<AnyElement>,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
     key: &mut usize,
     gidx: usize,
     target: PathBuf,
@@ -347,7 +347,7 @@ pub(crate) fn breadcrumb_seg(
     // re-navigate to where you already are, so it opens the command palette
     // targeted at that folder instead (Copy path / Reveal / new tab / …).
     is_current: bool,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
 ) -> AnyElement {
     let t = theme();
     div()
@@ -552,7 +552,7 @@ pub(crate) fn file_row(
     // ".." row) that runs `on_drop_file` when files are dropped on it.
     accept_drop: bool,
     // True while the tracked drag target is this row's folder: highlights the
-    // name cell (driven by Shuffle::drop_hover, not gpui's drag hover).
+    // name cell (driven by Folio::drop_hover, not gpui's drag hover).
     drop_hilite: bool,
     // When Some, this row is being renamed: the name shows as an editable field
     // with (text, cursor char-index, selection-anchor char-index, invalid).
@@ -721,7 +721,7 @@ pub(crate) fn icon_cell(
     selected: bool,
     ctx_active: bool,
     cell_w: f32,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
 ) -> AnyElement {
     let t = theme();
     let press_t = target.clone();
@@ -758,7 +758,7 @@ pub(crate) fn icon_cell(
             }
         }))
         // Press records a drag candidate; moving past the threshold starts a
-        // native OS drag (drop into Finder / other apps or back into Shuffle).
+        // native OS drag (drop into Finder / other apps or back into Folio).
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -818,7 +818,7 @@ pub(crate) fn column_row(
     is_dir: bool,
     selected: bool,
     ctx_active: bool,
-    cx: &Context<Shuffle>,
+    cx: &Context<Folio>,
 ) -> AnyElement {
     let t = theme();
     let icon = icon_element(&target, is_dir);

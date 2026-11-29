@@ -32,7 +32,7 @@ use crate::config::{
     read_path_list, read_string_list, UpdateCheck, UpdateCheckGlobal, UpdateStatus,
     write_config_string,
 };
-use crate::fs_listing::{dir_sig, FolderWatcher, forget_column_listing, FsBatch};
+use crate::fs_listing::{dir_sig, FolderWatcher, forget_column_listing, FsBatch, resort_column_cache};
 use crate::fs_ops::{FileJob, UndoEntry};
 use crate::keymap::{KeymapGlobal, set_active_keymap, utf16_at};
 use crate::macos::{
@@ -59,9 +59,10 @@ use crate::theme::{
 use crate::ui_widgets::fps_overlay;
 
 /// The root view: a workspace of one or two side-by-side panes.
-pub(crate) struct Shuffle {
+pub(crate) struct Folio {
     pub(crate) panes: Vec<Pane>,
     active_pane: usize,
+    last_folders_first: bool,
     /// Left pane's width fraction when two panes are shown (0.2..0.8).
     split_ratio: f32,
     /// In-progress divider drag: (cursor x at grab, split_ratio at grab).
@@ -232,7 +233,7 @@ pub(crate) struct Shuffle {
     ime_marked: Option<(TextField, usize)>,
 }
 
-impl Shuffle {
+impl Folio {
     pub(crate) fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
         ensure_base_icons(); // real folder/file icons ready before first render
         ensure_sidebar_icons(); // Applications/Documents/… + Mac/home icons
@@ -244,8 +245,21 @@ impl Shuffle {
         })
         .detach();
         // Sync + repaint whenever feature prefs change.
-        cx.observe_global::<PrefsGlobal>(|_, cx| {
-            set_active_prefs(cx.global::<PrefsGlobal>().0);
+        cx.observe_global::<PrefsGlobal>(|this, cx| {
+            let p = cx.global::<PrefsGlobal>().0;
+            set_active_prefs(p);
+            if this.last_folders_first != p.folders_first {
+                this.last_folders_first = p.folders_first;
+                for pane in &mut this.panes {
+                    for tab in &mut pane.tabs {
+                        tab.resort();
+                        if tab.find_query.is_some() {
+                            Self::recompute_tab_find(tab);
+                        }
+                    }
+                }
+                resort_column_cache(p.folders_first);
+            }
             cx.notify();
         })
         .detach();
@@ -421,11 +435,11 @@ impl Shuffle {
             }
         })
         .detach();
-        // Hidden debug harness (SHUFFLE_MQ_SIM=1): drive a marquee + edge drag
+        // Hidden debug harness (FOLIO_MQ_SIM=1): drive a marquee + edge drag
         // programmatically and log what the auto-scroll loop does. Synthetic OS
         // mouse events don't reach gpui, so this is how the mechanics are
         // verified end-to-end in-process.
-        if std::env::var_os("SHUFFLE_MQ_SIM").is_some() {
+        if std::env::var_os("FOLIO_MQ_SIM").is_some() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |this, cx| {
@@ -483,6 +497,7 @@ impl Shuffle {
         Self {
             panes: vec![Pane::new(dir)],
             active_pane: 0,
+            last_folders_first: prefs().folders_first,
             split_ratio: 0.5,
             divider_drag: None,
             split_epoch: 0,
@@ -898,7 +913,7 @@ impl Shuffle {
             UpdateStatus::Available(ver) => bar
                 .child(div().child("↑").text_sm())
                 .child(div().flex_1().child(format!(
-                    "Shuffle {ver} is available (you have v{}).",
+                    "Folio {ver} is available (you have v{}).",
                     env!("CARGO_PKG_VERSION")
                 )))
                 .child(
@@ -933,7 +948,7 @@ impl Shuffle {
             UpdateStatus::Downloading(ver) => bar.child(div().child("↓").text_sm()).child(
                 div()
                     .flex_1()
-                    .child(format!("Downloading Shuffle {ver}… the app will relaunch itself.")),
+                    .child(format!("Downloading Folio {ver}… the app will relaunch itself.")),
             ),
             UpdateStatus::Failed(reason) => bar
                 .child(div().child("⚠").text_sm())
@@ -1181,7 +1196,7 @@ impl Shuffle {
     }
 }
 
-impl EntityInputHandler for Shuffle {
+impl EntityInputHandler for Folio {
     fn text_for_range(
         &mut self,
         range: std::ops::Range<usize>,
@@ -1265,7 +1280,7 @@ impl EntityInputHandler for Shuffle {
     }
 }
 
-impl Render for Shuffle {
+impl Render for Folio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         // Kick off any pending waterfall folder reads before rendering the tree.

@@ -20,7 +20,7 @@ use crate::macos::{
 };
 use crate::model::{
     Action, items_label, PALETTE_MAX_ROWS, PALETTE_ROW_H, PaletteAction, PaletteItem, path_label,
-    SortKey, TextField, ViewMode,
+    SortKey, Tab, TextField, ViewMode,
 };
 use crate::prefs::{apply_prefs, palette_alpha, prefs};
 use crate::search::{
@@ -31,10 +31,10 @@ use crate::search::{
 use crate::settings::open_settings_window;
 use crate::theme::{Theme, theme};
 use crate::ui_widgets::{palette_hint, static_scrollbar_thumb};
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     /// (Re)build the ~/ fuzzy index on a background thread, then swap it in.
     /// The previous index keeps serving searches until the new one lands.
@@ -387,7 +387,7 @@ impl Shuffle {
             ],
             Some(Action::Open(_, false)) => vec![
                 (PaletteAction::Open, "Open file"),
-                (PaletteAction::RevealShuffle, "Show in enclosing folder"),
+                (PaletteAction::RevealFolio, "Show in enclosing folder"),
                 (PaletteAction::OpenNewTab, "Open folder in new tab"),
                 (PaletteAction::RevealFinder, "Reveal in Finder"),
                 (PaletteAction::CopyPath, "Copy path"),
@@ -415,7 +415,7 @@ impl Shuffle {
                     let _ = Command::new("open").arg(&path).spawn();
                 }
             }
-            PaletteAction::RevealShuffle => {
+            PaletteAction::RevealFolio => {
                 self.close_palette(cx);
                 self.navigate_to(parent(), cx);
                 let pane = self.active_pane;
@@ -1716,7 +1716,11 @@ impl Shuffle {
     /// Recompute a pane's `find_results`. Empty query shows every entry;
     /// otherwise filters + ranks by similarity (typo-tolerant).
     pub(super) fn recompute_find(&mut self, pane: usize) {
-        let tab = self.tab_mut(pane);
+        Self::recompute_tab_find(self.tab_mut(pane));
+    }
+
+    /// Refresh the filter results for a tab, including inactive tabs.
+    pub(super) fn recompute_tab_find(tab: &mut Tab) {
         let Some(q) = tab.find_query.as_deref() else {
             return;
         };

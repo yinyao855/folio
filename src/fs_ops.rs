@@ -104,7 +104,7 @@ fn validate_copy_destination(src: &Path, dir: &Path) -> std::io::Result<()> {
 // - every placement goes through the kernel's own exclusive check
 //   (`renamex_np(RENAME_EXCL)`, `copyfile(COPYFILE_EXCL)`), so there is no
 //   window between "is the name free?" and "take it";
-// - copies are written to a hidden `.shuffle-partial-…` sibling in the
+// - copies are written to a hidden `.folio-partial-…` sibling in the
 //   destination folder and published with one exclusive rename, so a crash or
 //   cancel leaves at most a hidden dotfile (swept once it's a day old);
 // - a move that has to copy (another volume) flushes the copy to disk, then
@@ -261,7 +261,7 @@ fn transfer_undo_steps(kind: TransferKind, placed: Vec<Placed>, as_placed: bool)
 // --- no-clobber primitives (macOS) ---
 
 /// Prefix of staged, not-yet-published copies.
-pub(crate) const STAGE_PREFIX: &str = ".shuffle-partial-";
+pub(crate) const STAGE_PREFIX: &str = ".folio-partial-";
 /// Publish in-file progress at most every this many bytes per file.
 const PROGRESS_STEP: u64 = 1 << 20;
 
@@ -324,7 +324,7 @@ pub(crate) fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
     if !case_only {
         return rename_excl(from, to);
     }
-    let tmp = from.with_file_name(format!(".shuffle-rename-{}-{}", std::process::id(), next_serial()));
+    let tmp = from.with_file_name(format!(".folio-rename-{}-{}", std::process::id(), next_serial()));
     rename_excl(from, &tmp)?;
     rename_excl(&tmp, to).inspect_err(|_| {
         let _ = rename_excl(&tmp, from);
@@ -480,7 +480,7 @@ fn copy_pool() -> &'static rayon::ThreadPool {
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(4)
-            .thread_name(|i| format!("shuffle-copy-{i}"))
+            .thread_name(|i| format!("folio-copy-{i}"))
             .build()
             .expect("copy thread pool")
     })
@@ -1078,7 +1078,7 @@ pub(crate) fn revert_renames(pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Path
         if fs::symlink_metadata(to).is_err() {
             continue;
         }
-        let tmp = to.with_file_name(format!(".shuffle-undo-{}-{}", std::process::id(), next_serial()));
+        let tmp = to.with_file_name(format!(".folio-undo-{}-{}", std::process::id(), next_serial()));
         if rename_excl(to, &tmp).is_ok() {
             staged.push((tmp, from, to));
         }

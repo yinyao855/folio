@@ -50,7 +50,7 @@ pub(crate) fn home_dir() -> PathBuf {
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support/Shuffle"))
+        .map(|h| PathBuf::from(h).join("Library/Application Support/Folio"))
 }
 
 pub(crate) fn config_file(name: &str) -> Option<PathBuf> {
@@ -204,7 +204,7 @@ pub(crate) fn fetch_latest_tag() -> Option<String> {
     json_string_field(&body, "tag_name").map(|t| t.trim().to_string())
 }
 
-/// The Apple Developer Team that legitimately signs Shuffle. The self-updater
+/// The Apple Developer Team that legitimately signs Folio. The self-updater
 /// refuses to install a download signed by anyone else, so a tampered or
 /// spoofed DMG can never replace the app.
 const EXPECTED_TEAM_ID: &str = "Z69U4AQSH3";
@@ -226,7 +226,7 @@ impl PreparedUpdate {
     }
 }
 
-/// The `.app` bundle the running process lives in (…/Shuffle.app), if it can be
+/// The `.app` bundle the running process lives in (…/Folio.app), if it can be
 /// located from the executable path.
 pub(crate) fn current_app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -239,9 +239,9 @@ pub(crate) fn current_app_bundle() -> Option<PathBuf> {
 /// signed by our Team ID. Returns the mounted, verified update or a short reason
 /// on failure. Runs entirely off the UI thread.
 pub(crate) fn download_and_verify_update() -> Result<PreparedUpdate, String> {
-    let dir = std::env::temp_dir().join("shuffle-update");
+    let dir = std::env::temp_dir().join("folio-update");
     let _ = fs::create_dir_all(&dir);
-    let dmg = dir.join("Shuffle-latest.dmg");
+    let dmg = dir.join("Folio-latest.dmg");
 
     // Download (follow redirects, fail on HTTP errors, cap the time).
     let ok = Command::new("curl")
@@ -267,11 +267,11 @@ pub(crate) fn download_and_verify_update() -> Result<PreparedUpdate, String> {
     let mount = parse_hdiutil_mount(&String::from_utf8_lossy(&out.stdout))
         .ok_or_else(|| "couldn't find the mounted volume".to_string())?;
 
-    let app = mount.join("Shuffle.app");
+    let app = mount.join("Folio.app");
     let prepared = PreparedUpdate { dmg, mount, app: app.clone() };
     if !app.exists() {
         prepared.detach();
-        return Err("the update didn't contain Shuffle.app".to_string());
+        return Err("the update didn't contain Folio.app".to_string());
     }
     // Only install a download that is genuinely, verifiably ours.
     if let Err(e) = verify_app(&app) {
@@ -337,7 +337,7 @@ fn parse_hdiutil_mount(output: &str) -> Option<PathBuf> {
 pub(crate) fn launch_swap_and_relaunch(bundle: &Path, ready: &PreparedUpdate) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let pid = std::process::id();
-    let script = std::env::temp_dir().join("shuffle-selfupdate.sh");
+    let script = std::env::temp_dir().join("folio-selfupdate.sh");
     // $1 DEST bundle  $2 SRC app  $3 MOUNT  $4 DMG  $5 PID  $6 fallback URL
     // The swap NEVER deletes the old bundle — it renames it into the Trash
     // (Sparkle-style). Hard-deleting an app reads as an uninstall to macOS,
@@ -349,7 +349,7 @@ DEST="$1"; SRC="$2"; MOUNT="$3"; DMG="$4"; PID="$5"; URL="$6"
 # Wait (up to ~20s) for the old app to exit before touching its bundle.
 for _ in $(seq 1 200); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
 TRASH="$HOME/.Trash"
-OLD="$TRASH/Shuffle-old-$$.app"
+OLD="$TRASH/Folio-old-$$.app"
 ok=""
 if ditto "$SRC" "$DEST.updnew" 2>/dev/null; then
   # Defensive: a quarantined copy would launch translocated (and re-prompt).
@@ -372,7 +372,7 @@ if [ -n "$ok" ]; then
   # If the Trash move had failed, try once more now; never hard-delete it.
   case "$OLD" in
     "$TRASH"/*) : ;;
-    *) mv "$OLD" "$TRASH/Shuffle-old-$$.app" 2>/dev/null ;;
+    *) mv "$OLD" "$TRASH/Folio-old-$$.app" 2>/dev/null ;;
   esac
   open "$DEST"
 else
@@ -553,8 +553,8 @@ pub(crate) fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\n",
-            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\n",
+            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first
         );
         let _ = fs::write(&file, body);
     }
@@ -709,6 +709,7 @@ pub(crate) fn load_prefs() -> Prefs {
                     "double_click_folders" => p.double_click_folders = on,
                     "enter_opens" => p.enter_opens = on,
                     "group_by_kind" => p.group_by_kind = on,
+                    "folders_first" => p.folders_first = on,
                     "palette_opacity" => {
                         if let Ok(n) = v.trim().parse::<u8>() {
                             p.palette_opacity = n.clamp(20, 100);

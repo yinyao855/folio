@@ -418,7 +418,7 @@ pub(crate) fn command_matches(q: &str) -> Vec<PaletteItem> {
     if hit {
         out.push(PaletteItem {
             title: "Settings".to_string(),
-            subtitle: "Open Shuffle settings".to_string(),
+            subtitle: "Open Folio settings".to_string(),
             action: Action::OpenSettings,
             is_dir: false,
             title_hl: Vec::new(),
@@ -668,8 +668,8 @@ impl FileIndex {
     /// The query is whitespace-separated terms in any order, with fzf syntax
     /// (`!neg`, `^prefix`, `suffix$`, `'exact`). Each term is tried against
     /// the basename first, then the whole home-relative path; every term that
-    /// hits the basename lifts the entry a full tier, so "main shuffle" puts
-    /// `shuffle/src/main.rs` above files merely *under* a "main" folder.
+    /// hits the basename lifts the entry a full tier, so "main folio" puts
+    /// `folio/src/main.rs` above files merely *under* a "main" folder.
     /// Within a tier our name signals (exact / stem / prefix, coverage, depth,
     /// dir) and nucleo's match quality order things, then `frecency` nudges
     /// near-ties toward frequently/recently visited folders.

@@ -179,7 +179,7 @@ fn keychain_account(s: &SftpServer) -> String {
 /// Store a server's password in the login Keychain (updating any existing one).
 pub(crate) fn keychain_set_password(s: &SftpServer, pw: &str) {
     let _ = Command::new("security")
-        .args(["add-generic-password", "-U", "-s", "shuffle-sftp", "-a"])
+        .args(["add-generic-password", "-U", "-s", "folio-sftp", "-a"])
         .arg(keychain_account(s))
         .arg("-w")
         .arg(pw)
@@ -189,7 +189,7 @@ pub(crate) fn keychain_set_password(s: &SftpServer, pw: &str) {
 /// Remove a server's stored password.
 pub(crate) fn keychain_delete_password(s: &SftpServer) {
     let _ = Command::new("security")
-        .args(["delete-generic-password", "-s", "shuffle-sftp", "-a"])
+        .args(["delete-generic-password", "-s", "folio-sftp", "-a"])
         .arg(keychain_account(s))
         .output();
 }
@@ -197,7 +197,7 @@ pub(crate) fn keychain_delete_password(s: &SftpServer) {
 /// Read a server's stored password back from the Keychain (empty = none).
 fn keychain_get_password(s: &SftpServer) -> Option<String> {
     let out = Command::new("security")
-        .args(["find-generic-password", "-w", "-s", "shuffle-sftp", "-a"])
+        .args(["find-generic-password", "-w", "-s", "folio-sftp", "-a"])
         .arg(keychain_account(s))
         .output()
         .ok()?;
@@ -213,7 +213,7 @@ fn keychain_get_password(s: &SftpServer) -> Option<String> {
 /// `sftp`, types the password at the prompt (password AND keyboard-interactive
 /// servers both use this prompt), and leaves a persistent ControlMaster socket
 /// that later operations reuse without re-authenticating. Created once.
-/// Args: <control-socket> <user@host> <port>. Env: SHUFFLE_SFTP_PW.
+/// Args: <control-socket> <user@host> <port>. Env: FOLIO_SFTP_PW.
 fn ensure_connect_expect() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = config_dir()?.join("sftp-connect.exp");
@@ -222,7 +222,7 @@ set timeout 25
 set sock [lindex $argv 0]
 set target [lindex $argv 1]
 set port [lindex $argv 2]
-set pw $env(SHUFFLE_SFTP_PW)
+set pw $env(FOLIO_SFTP_PW)
 spawn sftp -o ControlMaster=yes -o ControlPath=$sock -o ControlPersist=180 \
   -o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new \
   -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -P $port $target
@@ -279,7 +279,7 @@ fn ensure_master(server: &SftpServer) -> Result<(), String> {
         .arg(ssh_control_path(server))
         .arg(server.target())
         .arg(port.to_string())
-        .env("SHUFFLE_SFTP_PW", pw)
+        .env("FOLIO_SFTP_PW", pw)
         .output()
         .map_err(|e| format!("couldn't launch expect: {e}"))?;
     match out.status.code() {
@@ -357,7 +357,7 @@ fn ssh_control_path(s: &SftpServer) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.display().hash(&mut h);
-    PathBuf::from(format!("/tmp/shuffle-ssh-{:016x}.sock", h.finish()))
+    PathBuf::from(format!("/tmp/folio-ssh-{:016x}.sock", h.finish()))
 }
 
 /// Common `ssh`/`sftp` options for a server: multiplexing, non-interactive

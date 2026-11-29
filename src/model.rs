@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 use chrono::{DateTime, Local};
 use gpui::{Context, div, prelude::*, rgb, ScrollHandle, UniformListScrollHandle, Window};
 
-use crate::app::Shuffle;
+use crate::app::Folio;
 use crate::config::home_dir;
 use crate::fs_listing::{DirSig, sort_entries};
 use crate::prefs::prefs;
@@ -183,7 +183,7 @@ pub(crate) enum PaletteAction {
     /// Open the item (navigate into a dir / launch a file's default app).
     Open,
     /// Navigate to the file's enclosing folder and select it.
-    RevealShuffle,
+    RevealFolio,
     /// Open the folder (or the file's folder) in a new tab.
     OpenNewTab,
     /// Reveal in Finder.
@@ -208,7 +208,7 @@ pub(crate) enum Action {
 /// (None when invoked on empty space).
 /// A right-click menu action, invoked with full app access so any existing
 /// method (rename needs the window, most need `cx`) can back a menu row.
-type MenuOp = Rc<dyn Fn(&mut Shuffle, &mut Window, &mut Context<Shuffle>)>;
+type MenuOp = Rc<dyn Fn(&mut Folio, &mut Window, &mut Context<Folio>)>;
 
 /// One entry in the (data-driven) right-click menu. The whole tree is built
 /// once when the menu opens and stored on [`ContextMenu`]; rendering, hover
@@ -289,7 +289,7 @@ pub(crate) const MENU_ROW_H: f32 = 26.0;
 
 pub(crate) fn mi(
     label: impl Into<String>,
-    on: impl Fn(&mut Shuffle, &mut Window, &mut Context<Shuffle>) + 'static,
+    on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
@@ -310,7 +310,7 @@ pub(crate) fn rename_hint() -> &'static str {
 pub(crate) fn mi_hint(
     label: impl Into<String>,
     hint: &'static str,
-    on: impl Fn(&mut Shuffle, &mut Window, &mut Context<Shuffle>) + 'static,
+    on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
         MenuNode::Item { label, dot, checked, danger, on, .. } => {
@@ -323,7 +323,7 @@ pub(crate) fn mi_hint(
 pub(crate) fn mi_danger(
     label: impl Into<String>,
     hint: Option<&'static str>,
-    on: impl Fn(&mut Shuffle, &mut Window, &mut Context<Shuffle>) + 'static,
+    on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
         MenuNode::Item { label, dot, checked, on, .. } => {
@@ -336,7 +336,7 @@ pub(crate) fn mi_danger(
 pub(crate) fn mi_dot(
     label: impl Into<String>,
     dot: u32,
-    on: impl Fn(&mut Shuffle, &mut Window, &mut Context<Shuffle>) + 'static,
+    on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
         MenuNode::Item { label, hint, checked, danger, on, .. } => {
@@ -349,7 +349,7 @@ pub(crate) fn mi_dot(
 pub(crate) fn mi_check(
     label: impl Into<String>,
     checked: bool,
-    on: impl Fn(&mut Shuffle, &mut Window, &mut Context<Shuffle>) + 'static,
+    on: impl Fn(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
 ) -> MenuNode {
     match mi(label, on) {
         MenuNode::Item { label, hint, dot, danger, on, .. } => {
@@ -457,7 +457,7 @@ pub(crate) enum CloudSync {
 /// placeholder. See `chflags(2)` / `<sys/stat.h>`.
 pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
 
-/// How the listing is sorted. `None` is the default (folders first, by name).
+/// How the listing is sorted. `None` uses ascending natural name order.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum SortKey {
     None,
@@ -499,10 +499,11 @@ impl Tab {
     /// group them by kind and rebuild the section boundaries.
     pub(crate) fn resort(&mut self) {
         let (key, asc) = (self.sort_key, self.sort_asc);
-        sort_entries(&mut self.entries, key, asc);
-        if prefs().group_by_kind {
+        let p = prefs();
+        sort_entries(&mut self.entries, key, asc, p.folders_first);
+        if p.group_by_kind {
             let reverse = key == SortKey::Kind && !asc;
-            self.group_marks = group_entries_by_kind(&mut self.entries, reverse);
+            self.group_marks = group_entries_by_kind(&mut self.entries, reverse, p.folders_first);
         } else {
             self.group_marks.clear();
         }
@@ -593,11 +594,18 @@ fn kind_category(name: &str, is_dir: bool) -> (u8, &'static str) {
 
 /// Stable-group `entries` by broad category (already sorted by the user's
 /// criterion) and return the section boundaries. Sections follow a fixed order
-/// (reversed when sorting by Kind descending); order inside a section is kept.
-pub(crate) fn group_entries_by_kind(entries: &mut [Entry], reverse: bool) -> Vec<(usize, String, usize)> {
+/// (reversed when sorting by Kind descending, with optional folder priority).
+/// Order inside a section is kept.
+pub(crate) fn group_entries_by_kind(
+    entries: &mut [Entry],
+    reverse: bool,
+    folders_first: bool,
+) -> Vec<(usize, String, usize)> {
     use std::cmp::Reverse;
     if reverse {
-        entries.sort_by_cached_key(|e| Reverse(kind_category(&e.name, e.is_dir).0));
+        entries.sort_by_cached_key(|e| {
+            (folders_first && !e.is_dir, Reverse(kind_category(&e.name, e.is_dir).0))
+        });
     } else {
         entries.sort_by_cached_key(|e| kind_category(&e.name, e.is_dir).0);
     }

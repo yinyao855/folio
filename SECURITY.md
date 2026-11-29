@@ -1,18 +1,18 @@
 # Security & build provenance
 
-Shuffle is a file manager — it has broad filesystem access, an integrated
+Folio is a file manager — it has broad filesystem access, an integrated
 terminal, and an auto-updater. So beyond Apple's code signing and notarization
 (which prove *who* signed a build), every release also ships with **GitHub build
 provenance attestations** that prove *what source* it was built from.
 
 ## Verify a download
 
-Every `Shuffle.dmg` published on the [Releases page][releases] is built in CI and
-attested. Before installing, you can cryptographically confirm the DMG you
-downloaded was built by this repo's release workflow from a specific commit:
+The release workflow attests the `Folio.dmg` it publishes. You can verify the
+source commit for a downloaded DMG using the repository that published it.
+Replace `OWNER/REPO` with that repository's GitHub owner and name.
 
 ```sh
-gh attestation verify Shuffle.dmg -R WizenPainter/shuffle
+gh attestation verify Folio.dmg -R OWNER/REPO
 ```
 
 (Requires the [GitHub CLI][gh] 2.49+. `gh auth login` once if you haven't.)
@@ -25,7 +25,7 @@ doesn't match anything this repository built.
 You can also inspect the raw attestation:
 
 ```sh
-gh attestation verify Shuffle.dmg -R WizenPainter/shuffle --format json
+gh attestation verify Folio.dmg -R OWNER/REPO --format json
 ```
 
 ### What this proves (and what it doesn't)
@@ -103,7 +103,6 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 The tag must match `Cargo.toml`'s version or the build fails fast.
 
-[releases]: https://github.com/WizenPainter/shuffle/releases/latest
 [workflow]: .github/workflows/release.yml
 [gh]: https://cli.github.com
 [attest]: https://github.com/actions/attest-build-provenance

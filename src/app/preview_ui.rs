@@ -26,10 +26,10 @@ use crate::preview::{
 use crate::settings::{info_row, settings_title};
 use crate::sftp::sftp_batch;
 use crate::theme::{Theme, theme, theme_is_dark};
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     /// Gather file info for `path` in the background (once), then repaint.
     pub(super) fn ensure_info(&self, path: PathBuf, cx: &mut Context<Self>) {

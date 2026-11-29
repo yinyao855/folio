@@ -1,23 +1,23 @@
 #!/bin/bash
-# Assemble Shuffle.app from the release binary + AppIcon.icns.
+# Assemble Folio.app from the release binary + AppIcon.icns.
 # Run `cargo build --release` first.
 set -e
 cd "$(dirname "$0")"
 
-APP="Shuffle.app"
+APP="Folio.app"
 # Version from Cargo.toml so the bundle matches the crate.
 VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# Prefer a universal binary (arm64 + x86_64) so Shuffle runs on both Apple
+# Prefer a universal binary (arm64 + x86_64) so Folio runs on both Apple
 # Silicon and Intel Macs — but ONLY when the per-target pair is current. A
-# plain `cargo build --release` writes target/release/shuffle and does NOT
+# plain `cargo build --release` writes target/release/folio and does NOT
 # refresh the per-target binaries, so blindly preferring them ships a stale
 # build (this silently shipped a week-old binary in every dev bundle once).
-ARM_BIN="target/aarch64-apple-darwin/release/shuffle"
-X86_BIN="target/x86_64-apple-darwin/release/shuffle"
-PLAIN_BIN="target/release/shuffle"
+ARM_BIN="target/aarch64-apple-darwin/release/folio"
+X86_BIN="target/x86_64-apple-darwin/release/folio"
+PLAIN_BIN="target/release/folio"
 USE_UNIVERSAL=false
 if [ -f "$ARM_BIN" ] && [ -f "$X86_BIN" ]; then
     USE_UNIVERSAL=true
@@ -29,11 +29,11 @@ if [ -f "$ARM_BIN" ] && [ -f "$X86_BIN" ]; then
     fi
 fi
 if $USE_UNIVERSAL; then
-    lipo -create "$ARM_BIN" "$X86_BIN" -output "$APP/Contents/MacOS/shuffle"
-    echo "Universal binary: $(lipo -archs "$APP/Contents/MacOS/shuffle")"
+    lipo -create "$ARM_BIN" "$X86_BIN" -output "$APP/Contents/MacOS/folio"
+    echo "Universal binary: $(lipo -archs "$APP/Contents/MacOS/folio")"
 else
-    cp "$PLAIN_BIN" "$APP/Contents/MacOS/shuffle"
-    echo "Single-arch binary: $(lipo -archs "$APP/Contents/MacOS/shuffle")"
+    cp "$PLAIN_BIN" "$APP/Contents/MacOS/folio"
+    echo "Single-arch binary: $(lipo -archs "$APP/Contents/MacOS/folio")"
 fi
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
@@ -75,10 +75,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key>            <string>Shuffle</string>
-    <key>CFBundleDisplayName</key>     <string>Shuffle</string>
-    <key>CFBundleExecutable</key>      <string>shuffle</string>
-    <key>CFBundleIdentifier</key>      <string>com.shuffle.app</string>
+    <key>CFBundleName</key>            <string>Folio</string>
+    <key>CFBundleDisplayName</key>     <string>Folio</string>
+    <key>CFBundleExecutable</key>      <string>folio</string>
+    <key>CFBundleIdentifier</key>      <string>com.folio.app</string>
     <key>CFBundleIconFile</key>        <string>AppIcon</string>
     <key>CFBundlePackageType</key>     <string>APPL</string>
     <key>CFBundleShortVersionString</key> <string>$VERSION</string>
@@ -86,8 +86,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key>  <string>12.0</string>
     <key>NSHighResolutionCapable</key> <true/>
     <key>LSApplicationCategoryType</key> <string>public.app-category.utilities</string>
-    <!-- Shuffle can open folders, so it can be made the default folder
-         handler (Settings › General › "Open folders in Shuffle") and receive
+    <!-- Folio can open folders, so it can be made the default folder
+         handler (Settings › General › "Open folders in Folio") and receive
          "open ." from Terminal. "Alternate" never takes over by itself. -->
     <key>CFBundleDocumentTypes</key>
     <array>
@@ -106,7 +106,7 @@ PLIST
 # bundle). A stable signing identity + fixed bundle id is what lets macOS
 # remember granted folder/privacy permissions across launches and rebuilds,
 # instead of re-prompting every run (which ad-hoc signing causes).
-SIGN_ID="${SHUFFLE_SIGN_ID:-Apple Development: Jaime Guzman (7UB4C2P6D6)}"
+SIGN_ID="${FOLIO_SIGN_ID:-Apple Development: Jaime Guzman (7UB4C2P6D6)}"
 if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
     SIGN_WITH="$SIGN_ID"
     echo "Signed with: $SIGN_ID"
@@ -122,6 +122,6 @@ for helper in removebg cloudctl; do
         codesign --force --sign "$SIGN_WITH" "$APP/Contents/MacOS/$helper"
     fi
 done
-codesign --force --sign "$SIGN_WITH" --identifier com.shuffle.app "$APP"
+codesign --force --sign "$SIGN_WITH" --identifier com.folio.app "$APP"
 codesign -dv --verbose=2 "$APP" 2>&1 | grep -iE 'Identifier|Authority|Signature' | head -3
 echo "Built $APP"

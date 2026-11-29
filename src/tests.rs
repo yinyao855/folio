@@ -48,7 +48,7 @@ fn run_with_deadline_kills_a_stalled_child() {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shuffle-test-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("folio-test-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -317,8 +317,8 @@ fn group_by_kind_row_mapping() {
         entry("dir", true, 0, t),
         entry("a.pdf", false, 1, t),
     ];
-    sort_entries(&mut v, SortKey::Name, true);
-    let marks = group_entries_by_kind(&mut v, false);
+    sort_entries(&mut v, SortKey::Name, true, true);
+    let marks = group_entries_by_kind(&mut v, false, true);
     // Broad categories in a fixed order: Folders, Images, PDF.
     assert_eq!(marks.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Folders", "Images", "PDF"]);
     assert_eq!(marks.iter().map(|m| m.2).collect::<Vec<_>>(), [1, 1, 2]);
@@ -343,6 +343,10 @@ fn group_by_kind_row_mapping() {
     for e in 0..4 {
         assert_eq!(tab.row_ref(tab.entry_row(e)), Some(RowRef::Entry(e)));
     }
+    tab.sort_key = SortKey::Kind;
+    tab.sort_asc = false;
+    tab.resort();
+    assert_eq!(tab.group_marks[0].1, "Folders");
 }
 
 #[test]
@@ -360,21 +364,63 @@ fn sort_ties_break_by_natural_name_deterministically() {
         for asc in [true, false] {
             let mut a = base.clone();
             let mut b: Vec<Entry> = base.iter().rev().cloned().collect();
-            sort_entries(&mut a, key, asc);
-            sort_entries(&mut b, key, asc);
+            sort_entries(&mut a, key, asc, false);
+            sort_entries(&mut b, key, asc, false);
             assert_eq!(names(&a), names(&b), "{:?} asc={asc}", key.label());
         }
     }
     let mut v = base.clone();
-    sort_entries(&mut v, SortKey::None, true);
+    sort_entries(&mut v, SortKey::None, true, false);
     assert_eq!(names(&v), ["dir", "file1", "File2", "file10"]);
     // Equal sizes keep natural A→Z even when sorting descending.
-    sort_entries(&mut v, SortKey::Size, false);
+    sort_entries(&mut v, SortKey::Size, false, false);
     assert_eq!(names(&v), ["file1", "File2", "file10", "dir"]);
-    sort_entries(&mut v, SortKey::Modified, false);
+    sort_entries(&mut v, SortKey::Modified, false, false);
     assert_eq!(names(&v), ["dir", "file1", "File2", "file10"]);
-    sort_entries(&mut v, SortKey::Name, false);
+    sort_entries(&mut v, SortKey::Name, false, false);
     assert_eq!(names(&v), ["file10", "File2", "file1", "dir"]);
+}
+
+#[test]
+fn sort_folders_first_across_all_keys_and_directions() {
+    let early = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+    let late = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2000));
+    let mut base = [
+        entry("a10.txt", false, 10, late),
+        entry("z10", true, 2, early),
+        entry("a2.pdf", false, 8, early),
+        entry("z2", true, 4, late),
+    ];
+    for e in &mut base {
+        e.created = e.modified;
+    }
+    for (key, ascending, descending) in [
+        (SortKey::None, ["z2", "z10", "a2.pdf", "a10.txt"], ["z2", "z10", "a2.pdf", "a10.txt"]),
+        (SortKey::Name, ["z2", "z10", "a2.pdf", "a10.txt"], ["z10", "z2", "a10.txt", "a2.pdf"]),
+        (SortKey::Kind, ["z2", "z10", "a2.pdf", "a10.txt"], ["z2", "z10", "a10.txt", "a2.pdf"]),
+        (SortKey::Modified, ["z10", "z2", "a2.pdf", "a10.txt"], ["z2", "z10", "a10.txt", "a2.pdf"]),
+        (SortKey::Created, ["z10", "z2", "a2.pdf", "a10.txt"], ["z2", "z10", "a10.txt", "a2.pdf"]),
+        (SortKey::Size, ["z10", "z2", "a2.pdf", "a10.txt"], ["z2", "z10", "a10.txt", "a2.pdf"]),
+    ] {
+        for (asc, expected) in [(true, ascending), (false, descending)] {
+            let mut entries = base.clone();
+            sort_entries(&mut entries, key, asc, true);
+            assert_eq!(names(&entries), expected, "{} asc={asc}", key.label());
+        }
+    }
+
+    let mut entries = base;
+    for asc in [true, false] {
+        sort_entries(&mut entries, SortKey::None, asc, false);
+        assert_eq!(names(&entries), ["a2.pdf", "a10.txt", "z2", "z10"]);
+    }
+    sort_entries(&mut entries, SortKey::Size, false, false);
+    assert_eq!(names(&entries), ["a10.txt", "a2.pdf", "z2", "z10"]);
+}
+
+#[test]
+fn folders_first_defaults_to_true() {
+    assert!(Prefs::default().folders_first);
 }
 
 #[test]
@@ -607,7 +653,7 @@ fn transfer_copy_move_and_no_clobber() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// Leftover `.shuffle-partial-*` names in `dir`.
+/// Leftover `.folio-partial-*` names in `dir`.
 fn partials(dir: &Path) -> Vec<String> {
     fs::read_dir(dir)
         .unwrap()
@@ -780,7 +826,7 @@ fn folder_metadata_survives_copy() {
         assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) }, 0);
     };
     let c = c_path(&src).unwrap();
-    let (xname, val) = (c"com.shuffle.test", b"kept");
+    let (xname, val) = (c"com.folio.test", b"kept");
     assert_eq!(
         unsafe { libc::setxattr(c.as_ptr(), xname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) },
         0
@@ -1097,12 +1143,12 @@ fn hits(index: &FileIndex, q: &str) -> Vec<String> {
 #[test]
 fn search_multi_term_any_order() {
     let index = test_index(&[
-        ("Projects/shuffle/src/main.rs", false),
+        ("Projects/folio/src/main.rs", false),
         ("Projects/other/main.rs", false),
-        ("Projects/shuffle/README.md", false),
+        ("Projects/folio/README.md", false),
     ]);
-    for q in ["main shuffle", "shuffle main", "src shuf main"] {
-        assert_eq!(hits(&index, q), vec!["Projects/shuffle/src/main.rs"], "{q}");
+    for q in ["main folio", "folio main", "src foli main"] {
+        assert_eq!(hits(&index, q), vec!["Projects/folio/src/main.rs"], "{q}");
     }
 }
 

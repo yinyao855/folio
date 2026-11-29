@@ -18,10 +18,10 @@ use crate::prefs::prefs;
 use crate::settings::Settings;
 use crate::sftp::{sftp_home, SftpServer};
 use crate::theme::{Theme, theme};
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     /// Current scrolled distance from the top, in pixels.
     pub(super) fn current_scrolled(&self, pane: usize) -> f32 {
@@ -979,7 +979,7 @@ impl Shuffle {
     /// If a left-press on a row has moved past the drag threshold, hand the
     /// current selection to a native macOS drag session so the files can be
     /// dropped into Finder, Claude, Mail, or any other app (and back into
-    /// Shuffle's own folders/panes, which arrive as an external-file drop).
+    /// Folio's own folders/panes, which arrive as an external-file drop).
     pub(super) fn maybe_start_os_drag(&mut self, x: f32, y: f32, window: &Window, cx: &mut Context<Self>) {
         let Some((pane, path, (sx, sy))) = self.drag_candidate.clone() else {
             return;

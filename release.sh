@@ -5,15 +5,13 @@
 # the DMG to the source commit. DMGs built here locally are signed + notarized
 # but NOT attested, so users can't `gh attestation verify` them. Prefer tagging.
 #
-# Cut a new Shuffle release and publish it to GitHub as the "latest" release,
-# so the website's fixed download link always serves the newest version.
+# Cut a new Folio release and publish it to GitHub as the "latest" release.
 #
 # It builds a signed + notarized DMG, then creates/updates the GitHub release
 # tagged v<version> (version comes from Cargo.toml) and uploads the DMG under
-# BOTH a versioned name (Shuffle-<version>.dmg) and a STABLE name (Shuffle.dmg).
+# BOTH a versioned name (Folio-<version>.dmg) and a STABLE name (Folio.dmg).
 #
-# The stable name is what makes the website link never change:
-#   https://github.com/WizenPainter/shuffle/releases/latest/download/Shuffle.dmg
+# The stable name gives Folio releases a version-independent download path.
 #
 # Prerequisites (one-time): notarytool profile stored (see make_dmg.sh), and
 # `gh auth login` done. BEFORE running: bump `version` in Cargo.toml, then
@@ -25,8 +23,8 @@ cd "$(dirname "$0")"
 REPO="WizenPainter/shuffle"
 VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
 TAG="v$VERSION"
-DMG="Shuffle-$VERSION.dmg"
-STABLE="Shuffle.dmg"
+DMG="Folio-$VERSION.dmg"
+STABLE="Folio.dmg"
 
 # Warn if the current commit isn't pushed (the release would tag the wrong state).
 if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -37,15 +35,15 @@ fi
 echo "==> Building signed + notarized $DMG (universal: arm64 + x86_64)"
 # Bake the commit into the binary so Settings shows "Version X (sha)" —
 # otherwise released builds read "(dev)" and can't be told apart.
-export SHUFFLE_BUILD_SHA="$(git rev-parse --short HEAD)"
+export FOLIO_BUILD_SHA="$(git rev-parse --short HEAD)"
 # Build both slices so the release runs on Apple Silicon and Intel Macs;
 # make_app.sh lipos them into one universal binary.
 cargo build --release --target aarch64-apple-darwin
 cargo build --release --target x86_64-apple-darwin
-SHUFFLE_SIGN_ID="__force_adhoc__" ./make_app.sh   # make_dmg re-signs with Developer ID
+FOLIO_SIGN_ID="__force_adhoc__" ./make_app.sh   # make_dmg re-signs with Developer ID
 ./make_dmg.sh
 
-# A stable-named copy so /releases/latest/download/Shuffle.dmg always resolves.
+# A stable-named copy so /releases/latest/download/Folio.dmg always resolves.
 cp "$DMG" "$STABLE"
 
 echo "==> Publishing GitHub release $TAG"
@@ -56,13 +54,13 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
 else
     gh release create "$TAG" "$DMG" "$STABLE" \
         --repo "$REPO" \
-        --title "Shuffle $VERSION" \
-        --notes "Shuffle $VERSION" \
+        --title "Folio $VERSION" \
+        --notes "Folio $VERSION" \
         --latest
 fi
 
 echo
-echo "Done. Website download link (never changes):"
+echo "Done. Stable Folio download link:"
 echo "  https://github.com/$REPO/releases/latest/download/$STABLE"
 echo "Release page:"
 echo "  https://github.com/$REPO/releases/latest"

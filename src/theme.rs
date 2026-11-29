@@ -99,7 +99,7 @@ const fn light_theme(bg: u32, text: u32, accent: u32) -> Theme {
 pub(crate) const PRESETS: &[(&str, Theme)] = &[
     // --- Hand-tuned signatures ---
     (
-        "Shuffle Dark",
+        "Folio Dark",
         Theme {
             bg: 0x1e1e22,
             sidebar: 0x17171a,

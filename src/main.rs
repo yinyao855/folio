@@ -1,4 +1,4 @@
-//! Shuffle — a fast, snappy file manager for Apple Silicon Macs.
+//! Folio — a fast, snappy file manager for macOS.
 //!
 //! Milestone 2: a left sidebar of shortcuts.
 //! - Recent: directories visited recently (tracked + persisted, most-recent first).
@@ -6,7 +6,7 @@
 //! - Favorites: Applications, Pictures, Documents, Downloads.
 //! - Locations: Macintosh HD (/) and the current user's home directory.
 //! Clicking any item navigates the main listing. The active location is
-//! highlighted. State lives in ~/Library/Application Support/Shuffle/.
+//! highlighted. State lives in ~/Library/Application Support/Folio/.
 
 mod app;
 mod config;
@@ -40,7 +40,7 @@ use gpui::{
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSString;
 
-use crate::app::Shuffle;
+use crate::app::Folio;
 use crate::config::{
     home_dir, load_icon_bg, load_icon_pack, load_keymap, load_last_dir, load_menu_style,
     load_prefs, load_theme, UpdateCheckGlobal,
@@ -69,10 +69,10 @@ use crate::theme::{
 pub(crate) const RECENTS_CAP: usize = 12;
 
 // Menu-bar actions. OpenSettings/Quit are app-level; the rest are dispatched to
-// the focused explorer window and handled in `Shuffle::render`'s root.
-actions!(shuffle, [OpenSettings, Quit]);
+// the focused explorer window and handled in `Folio::render`'s root.
+actions!(folio, [OpenSettings, Quit]);
 actions!(
-    shuffle,
+    folio,
     [
         NewTab,
         NewFolder,
@@ -94,11 +94,11 @@ actions!(
 
 thread_local! {
     /// The main window's view, so the app-level ⌘, can open Settings in it.
-    static MAIN_VIEW: RefCell<Option<gpui::WeakEntity<Shuffle>>> = const { RefCell::new(None) };
+    static MAIN_VIEW: RefCell<Option<gpui::WeakEntity<Folio>>> = const { RefCell::new(None) };
 }
 
 fn main() {
-    // Hidden benchmark mode: `shuffle --index-bench <query>` builds the ~/ index
+    // Hidden benchmark mode: `folio --index-bench <query>` builds the ~/ index
     // and runs a search, printing timings and the top hits, then exits.
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--index-bench" {
@@ -128,7 +128,7 @@ fn main() {
         }
         return;
     }
-    // Hidden check: `shuffle --pdf-bench <file> [page]` renders one PDF page
+    // Hidden check: `folio --pdf-bench <file> [page]` renders one PDF page
     // through the inspector-pager pipeline and prints the result, then exits.
     if args.len() >= 3 && args[1] == "--pdf-bench" {
         let path = PathBuf::from(&args[2]);
@@ -293,7 +293,7 @@ fn main() {
         // Execute "Copy Path" (if present) on a sample path to confirm it runs.
         if let Some(cp) = acts.iter().find(|a| a.name == "Copy Path") {
             let out = Command::new(&cp.path)
-                .arg("/tmp/shuffle-script-test.txt")
+                .arg("/tmp/folio-script-test.txt")
                 .output();
             eprintln!("ran Copy Path -> exit {:?}", out.map(|o| o.status.code()));
         }
@@ -351,7 +351,7 @@ fn main() {
         return;
     }
 
-    // Hidden timing bench: `shuffle --dir-bench <path>` reports how long each
+    // Hidden timing bench: `folio --dir-bench <path>` reports how long each
     // load phase takes for a real folder.
     if args.len() >= 3 && args[1] == "--dir-bench" {
         let p = PathBuf::from(&args[2]);
@@ -424,7 +424,7 @@ fn main() {
     }
 
     let app = Application::new();
-    // Folders handed to us by macOS (\`open .\` once Shuffle is the default
+    // Folders handed to us by macOS (\`open .\` once Folio is the default
     // folder app, Open With, drops on the Dock icon). They can arrive before
     // the window exists, so they're queued and handled once the app runs.
     let (url_tx, url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -489,11 +489,11 @@ fn main() {
         ]);
         cx.set_menus(vec![
             Menu {
-                name: "Shuffle".into(),
+                name: "Folio".into(),
                 items: vec![
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Shuffle", Quit),
+                    MenuItem::action("Quit Folio", Quit),
                 ],
             },
             Menu {
@@ -590,7 +590,7 @@ fn default_folder_app_cached() -> bool {
 
 /// The content type macOS uses for folders, and the bundle ids that can own it.
 const FOLDER_UTI: &str = "public.folder";
-const SHUFFLE_BUNDLE_ID: &str = "com.shuffle.app";
+const FOLIO_BUNDLE_ID: &str = "com.folio.app";
 const FINDER_BUNDLE_ID: &str = "com.apple.finder";
 const LS_ROLES_ALL: u32 = 0xFFFF_FFFF;
 
@@ -601,7 +601,7 @@ extern "C" {
     fn LSCopyDefaultRoleHandlerForContentType(content_type: *const std::ffi::c_void, role: u32) -> *mut std::ffi::c_void;
 }
 
-/// Whether Shuffle is the system's default app for folders (`open .`).
+/// Whether Folio is the system's default app for folders (`open .`).
 fn is_default_folder_app() -> bool {
     use objc2_foundation::NSString;
     let ct = NSString::from_str(FOLDER_UTI);
@@ -614,15 +614,15 @@ fn is_default_folder_app() -> bool {
         }
         objc2::rc::Retained::<NSString>::from_raw(raw as *mut NSString)
     };
-    id.is_some_and(|s| s.to_string().eq_ignore_ascii_case(SHUFFLE_BUNDLE_ID))
+    id.is_some_and(|s| s.to_string().eq_ignore_ascii_case(FOLIO_BUNDLE_ID))
 }
 
-/// Make Shuffle (`on`) or Finder the default app for folders. Finder's own
+/// Make Folio (`on`) or Finder the default app for folders. Finder's own
 /// windows are unaffected either way; this changes who answers `open <dir>`.
 fn set_default_folder_app(on: bool) -> Result<(), String> {
     use objc2_foundation::NSString;
     let ct = NSString::from_str(FOLDER_UTI);
-    let id = NSString::from_str(if on { SHUFFLE_BUNDLE_ID } else { FINDER_BUNDLE_ID });
+    let id = NSString::from_str(if on { FOLIO_BUNDLE_ID } else { FINDER_BUNDLE_ID });
     // SAFETY: both arguments are valid CFStrings for the duration of the call.
     let status = unsafe {
         LSSetDefaultRoleHandlerForContentType(
@@ -650,7 +650,7 @@ fn open_main_window(cx: &mut App) {
         },
         |window, cx| {
             let view = cx.new(|cx| {
-                let mut finder = Shuffle::new(load_last_dir(), cx);
+                let mut finder = Folio::new(load_last_dir(), cx);
                 finder.prewarm_icons(cx);
                 finder.build_index(cx);
                 // Quietly check GitHub for a newer release (shows a banner if so).

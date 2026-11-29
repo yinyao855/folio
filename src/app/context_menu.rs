@@ -22,10 +22,10 @@ use crate::model::{
 use crate::prefs::prefs;
 use crate::theme::{menu_style, theme};
 use crate::ui_widgets::modal_backdrop;
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     // ----- right-click context menu -----
 

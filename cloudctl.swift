@@ -9,7 +9,7 @@
 //
 // Handles both iCloud Drive (Foundation ubiquitous APIs) and third-party File
 // Provider stores (Dropbox, Google Drive, OneDrive, … via NSFileProviderManager
-// / coordinated reads). Shuffle spawns this as a subprocess. Prints "ok" on
+// / coordinated reads). Folio spawns this as a subprocess. Prints "ok" on
 // success (`sync` prints "launched <App>" when it had to start the sync app);
 // a message to stderr and a non-zero exit on failure.
 import AppKit
@@ -111,9 +111,9 @@ var failure: String?
 
 // A coordinated read returns only once the file is fully downloaded, so a
 // large file on a slow link legitimately takes a while; the other calls just
-// hand a request to a daemon. SHUFFLE_CLOUDCTL_TIMEOUT overrides (tests).
+// hand a request to a daemon. FOLIO_CLOUDCTL_TIMEOUT overrides (tests).
 var deadline: Double = (action == "download" && !isICloud) ? 300 : 30
-if let s = ProcessInfo.processInfo.environment["SHUFFLE_CLOUDCTL_TIMEOUT"], let v = Double(s), v > 0 {
+if let s = ProcessInfo.processInfo.environment["FOLIO_CLOUDCTL_TIMEOUT"], let v = Double(s), v > 0 {
     deadline = v
 }
 
@@ -146,7 +146,7 @@ case ("download", false):
 
 case ("evict", false):
     // Third-party File Provider stores don't expose a reliable public evict;
-    // that's driven from the provider's own app. Report it so Shuffle can tell
+    // that's driven from the provider's own app. Report it so Folio can tell
     // the user (it only offers "Free Up Space" for iCloud).
     fail("evict: freeing space is only supported for iCloud Drive here; use the provider's app for this store")
 
@@ -154,7 +154,7 @@ default:
     fail("unreachable")
 }
 
-// Bound the wait so a wedged provider can't hang Shuffle's helper forever.
+// Bound the wait so a wedged provider can't hang Folio's helper forever.
 if sem.wait(timeout: .now() + deadline) == .timedOut {
     fail("timed out talking to the cloud provider")
 }

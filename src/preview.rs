@@ -146,7 +146,7 @@ pub(crate) fn remote_preview_temp(remote: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     std::env::temp_dir()
-        .join("shuffle-remote-preview")
+        .join("folio-remote-preview")
         .join(format!("{:016x}-{name}", h.finish()))
 }
 

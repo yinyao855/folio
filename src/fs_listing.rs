@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{Context, prelude::*};
 use rayon::prelude::*;
 
-use crate::app::Shuffle;
+use crate::app::Folio;
 use crate::macos::{cloud_kind, DATALESS_STAT};
 use crate::model::{Entry, kind_label, SortKey};
+use crate::prefs::prefs;
 use crate::preview::{FileInfo, INFO_CACHE};
 
 /// List a folder's visible subdirectories (sorted case-insensitively) plus its
@@ -457,7 +458,7 @@ impl PartialOrd for NatKey {
 /// The default ordering (folders first, then natural name). Uses
 /// `sort_by_cached_key` so each key is built once, not on every compare.
 pub(crate) fn sort_default(entries: &mut [Entry]) {
-    entries.sort_by_cached_key(|e| (!e.is_dir, NatKey::new(&e.name)));
+    sort_entries(entries, SortKey::None, true, true);
 }
 
 thread_local! {
@@ -479,7 +480,7 @@ const COL_CACHE_CAP: usize = 64;
 /// disk on the calling (UI) thread: a miss, or a listing marked stale by a
 /// refresh or the watcher, kicks off one background read for that folder and
 /// repaints when it lands. Meanwhile the old listing (or an empty column) shows.
-pub(crate) fn column_entries(dir: &Path, cx: &Context<Shuffle>) -> Vec<Entry> {
+pub(crate) fn column_entries(dir: &Path, cx: &Context<Folio>) -> Vec<Entry> {
     let (hit, stale) = COL_ENTRIES.with(|c| match c.borrow().get(dir) {
         Some((v, stale)) => (Some(v.clone()), *stale),
         None => (None, true),
@@ -489,7 +490,10 @@ pub(crate) fn column_entries(dir: &Path, cx: &Context<Shuffle>) -> Vec<Entry> {
         cx.spawn(async move |this, cx| {
             let d = dir.clone();
             // Columns only show name + icon, so the cheap (no-stat) read is enough.
-            let v = cx.background_spawn(async move { read_entries_fast(&d) }).await;
+            let mut v = cx.background_spawn(async move { read_entries_fast(&d) }).await;
+            if !prefs().folders_first {
+                sort_entries(&mut v, SortKey::None, true, false);
+            }
             COL_PENDING.with(|p| p.borrow_mut().remove(&dir));
             let stale = COL_REDIRTY.with(|r| r.borrow_mut().remove(&dir));
             store_column_listing(dir, v, stale);
@@ -498,6 +502,14 @@ pub(crate) fn column_entries(dir: &Path, cx: &Context<Shuffle>) -> Vec<Entry> {
         .detach();
     }
     hit.unwrap_or_default()
+}
+
+pub(crate) fn resort_column_cache(folders_first: bool) {
+    COL_ENTRIES.with(|cache| {
+        for (entries, _) in cache.borrow_mut().values_mut() {
+            sort_entries(entries, SortKey::None, true, folders_first);
+        }
+    });
 }
 
 fn store_column_listing(dir: PathBuf, v: Vec<Entry>, stale: bool) {
@@ -748,28 +760,35 @@ fn is_network_path(dir: &Path) -> bool {
     st.f_flags & libc::MNT_LOCAL as u32 == 0
 }
 
-/// Sort a directory listing in place by the given criterion/direction. Keys
-/// are built once per item (`sort_by_cached_key`), which matters for large
-/// folders. Every criterion tie-breaks on the natural name — always A→Z, even
-/// when the primary order is descending — so items with equal dates/sizes/kinds
-/// keep one stable order across reloads instead of following readdir order.
-pub(crate) fn sort_entries(entries: &mut [Entry], key: SortKey, asc: bool) {
+/// Sort a directory listing in place. Optional folder priority stays the same
+/// in either direction, and ties on metadata use ascending natural names.
+pub(crate) fn sort_entries(entries: &mut [Entry], key: SortKey, asc: bool, folders_first: bool) {
     use std::cmp::Reverse;
-    fn by<K: Ord>(entries: &mut [Entry], asc: bool, primary: impl Fn(&Entry) -> K) {
+    fn by<K: Ord>(
+        entries: &mut [Entry],
+        asc: bool,
+        folder_rank: impl Fn(&Entry) -> bool,
+        primary: impl Fn(&Entry) -> K,
+    ) {
         if asc {
-            entries.sort_by_cached_key(|e| (primary(e), NatKey::new(&e.name)));
+            entries.sort_by_cached_key(|e| (folder_rank(e), primary(e), NatKey::new(&e.name)));
         } else {
-            entries.sort_by_cached_key(|e| (Reverse(primary(e)), NatKey::new(&e.name)));
+            entries.sort_by_cached_key(|e| (folder_rank(e), Reverse(primary(e)), NatKey::new(&e.name)));
         }
     }
+    let folder_rank = |e: &Entry| folders_first && !e.is_dir;
+    // NatKey includes the original name as a final deterministic tie-breaker.
     match key {
-        SortKey::None => sort_default(entries),
-        SortKey::Name if asc => entries.sort_by_cached_key(|e| NatKey::new(&e.name)),
-        SortKey::Name => entries.sort_by_cached_key(|e| Reverse(NatKey::new(&e.name))),
-        SortKey::Kind => by(entries, asc, |e| kind_label(&e.name, e.is_dir).to_lowercase()),
-        SortKey::Modified => by(entries, asc, |e| e.modified),
-        SortKey::Created => by(entries, asc, |e| e.created),
-        SortKey::Size => by(entries, asc, |e| e.size),
+        SortKey::Name if !asc => {
+            entries.sort_by_cached_key(|e| (folder_rank(e), Reverse(NatKey::new(&e.name))));
+        }
+        SortKey::None | SortKey::Name => {
+            entries.sort_by_cached_key(|e| (folder_rank(e), NatKey::new(&e.name)));
+        }
+        SortKey::Kind => by(entries, asc, folder_rank, |e| kind_label(&e.name, e.is_dir).to_lowercase()),
+        SortKey::Modified => by(entries, asc, folder_rank, |e| e.modified),
+        SortKey::Created => by(entries, asc, folder_rank, |e| e.created),
+        SortKey::Size => by(entries, asc, folder_rank, |e| e.size),
     }
 }
 

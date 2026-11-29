@@ -29,10 +29,10 @@ use crate::ui_widgets::{
     ctx_disabled, ctx_item, ctx_separator, empty_hint, push_bookmark_nav, push_divider,
     push_group_member, push_nav, push_volume_nav, tip,
 };
-use super::Shuffle;
+use super::Folio;
 
 
-impl Shuffle {
+impl Folio {
 
     // ----- Connect to Server -----
 
@@ -498,7 +498,7 @@ impl Shuffle {
             )
     }
 
-    /// First-run SSH prompt: choose how Shuffle authenticates over SSH.
+    /// First-run SSH prompt: choose how Folio authenticates over SSH.
     pub(super) fn render_ssh_prompt(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = theme();
         let choice =
@@ -559,7 +559,7 @@ impl Shuffle {
                             .child("Connect over SSH"),
                     )
                     .child(div().text_xs().text_color(rgb(t.text_muted)).child(
-                        "How should Shuffle authenticate to SFTP servers? You can change this \
+                        "How should Folio authenticate to SFTP servers? You can change this \
                          anytime in Settings \u{2192} Connections.",
                     ))
                     .child(choice(
@@ -1214,7 +1214,7 @@ impl Shuffle {
     }
 
     /// Eject the volume at `vol` off the main thread. Panes showing a folder on
-    /// it move to the home folder first, so Shuffle itself doesn't hold it busy.
+    /// it move to the home folder first, so Folio itself doesn't hold it busy.
     pub(crate) fn eject_volume(&mut self, vol: PathBuf, cx: &mut Context<Self>) {
         let name = path_label(&vol);
         let keep_active = self.active_pane;

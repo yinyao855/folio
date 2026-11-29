@@ -1,4 +1,4 @@
-# Shuffle roadmap
+# Folio roadmap
 
 What is being worked on and what comes after. The order is driven by your
 votes: every planned item links to a GitHub discussion — open it and hit
