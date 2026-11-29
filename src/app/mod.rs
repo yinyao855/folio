@@ -19,7 +19,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, div,
     ease_out_quint, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, MouseButton,
     MouseDownEvent, MouseMoveEvent, point, prelude::*, px, relative, rgb, rgba, ScrollHandle,
-    size, UniformListScrollHandle, UTF16Selection, Window,
+    size, Task, UniformListScrollHandle, UTF16Selection, Window,
 };
 
 use crate::i18n;
@@ -85,6 +85,9 @@ pub(crate) struct Folio {
     sidebar_menu: Option<(f32, f32, SidebarTarget)>,
     /// Open "New Group" naming dialog: the name being typed (None = closed).
     group_dialog: Option<String>,
+    new_file_dialog: Option<(usize, String)>,
+    new_file_name_check: Option<Result<(), &'static str>>,
+    new_file_name_check_task: Option<Task<()>>,
     /// Sidebar section titles the user has collapsed (hidden their items).
     collapsed_sections: HashSet<String>,
     resize: Option<Resize>,
@@ -519,6 +522,9 @@ impl Folio {
             groups: load_groups(),
             sidebar_menu: None,
             group_dialog: None,
+            new_file_dialog: None,
+            new_file_name_check: None,
+            new_file_name_check_task: None,
             collapsed_sections: read_string_list("collapsed_sections.txt").into_iter().collect(),
             resize: None,
             scroll_drag: None,
@@ -1250,8 +1256,10 @@ impl EntityInputHandler for Folio {
         Some(utf16_at(&text, cursor.saturating_sub(n))..utf16_at(&text, cursor))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.ime_marked = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.ime_marked.take(), Some((TextField::NewFile, _))) {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -1564,6 +1572,9 @@ impl Render for Folio {
         }
         if self.group_dialog.is_some() {
             root = root.child(self.render_group_dialog(cx));
+        }
+        if self.new_file_dialog.is_some() {
+            root = root.child(self.render_new_file_dialog(cx));
         }
         if prefs().show_fps {
             root = root.child(fps_overlay());

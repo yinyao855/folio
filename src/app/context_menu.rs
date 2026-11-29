@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::{
     anchored, AnyElement, App, ClickEvent, ClipboardItem, Context, div, FontWeight, MouseButton,
-    point, prelude::*, px, rgb, rgba, Window,
+    point, prelude::*, px, rgb, rgba, ScrollHandle, Window,
 };
 
 use crate::i18n;
@@ -21,6 +21,7 @@ use crate::model::{
     mi_hint, path_label, push_menu_sep, rename_hint, SortKey, step_menu_sel, ViewMode,
 };
 use crate::prefs::prefs;
+use crate::templates::{discover_user_templates, ensure_user_templates_dir, NewFileKind};
 use crate::theme::{menu_style, theme};
 use crate::ui_widgets::modal_backdrop;
 use super::Folio;
@@ -48,6 +49,7 @@ impl Folio {
             target,
             nodes,
             open_sub: None,
+            flyout_scroll: ScrollHandle::new(),
             sel_root: None,
             sel_sub: None,
         });
@@ -87,6 +89,7 @@ impl Folio {
                     if let Some(m) = this.context_menu.as_mut() {
                         if m.sel_root == Some(i) && m.sel_sub.is_none() {
                             m.open_sub = want_sub;
+                            m.flyout_scroll.set_offset(point(px(0.0), px(0.0)));
                             cx.notify();
                         }
                     }
@@ -94,6 +97,9 @@ impl Folio {
             })
             .detach();
             return;
+        }
+        if m.open_sub != want_sub {
+            m.flyout_scroll.set_offset(point(px(0.0), px(0.0)));
         }
         m.open_sub = want_sub;
         cx.notify();
@@ -143,6 +149,9 @@ impl Folio {
                             m.open_sub.and_then(|i| m.nodes.get(i))
                         {
                             m.sel_sub = step_menu_sel(items, m.sel_sub, delta);
+                            if let Some(j) = m.sel_sub {
+                                m.flyout_scroll.scroll_to_item(j);
+                            }
                         }
                     } else {
                         m.sel_root = step_menu_sel(&m.nodes, m.sel_root, delta);
@@ -158,6 +167,9 @@ impl Folio {
                         if let Some(MenuNode::Sub { items, .. }) = m.nodes.get(i) {
                             m.open_sub = Some(i);
                             m.sel_sub = step_menu_sel(items, None, 1);
+                            if let Some(j) = m.sel_sub {
+                                m.flyout_scroll.scroll_to_item(j);
+                            }
                             cx.notify();
                         }
                     }
@@ -618,13 +630,50 @@ impl Folio {
                 push_menu_sep(&mut nodes);
             }
         }
-        nodes.push(mi(i18n::s().new_folder, move |this, window, cx| {
+        nodes.push(MenuNode::Sub {
+            label: i18n::s().new_menu.into(),
+            items: self.new_item_nodes(pane),
+        });
+        nodes
+    }
+
+    fn new_item_nodes(&self, pane: usize) -> Vec<MenuNode> {
+        let s = i18n::s();
+        let mut nodes = vec![mi_hint(s.new_folder_item, "⇧⌘N", move |this, window, cx| {
             this.close_context_menu(cx);
             this.new_folder(pane, window, cx);
+        }), MenuNode::Sep];
+        nodes.extend(NewFileKind::ALL.map(|kind| {
+            let label = format!("{} (.{})", kind.label(), kind.ext());
+            mi(label, move |this, window, cx| {
+                this.close_context_menu(cx);
+                this.new_file_from_template(pane, kind, window, cx);
+            })
         }));
-        nodes.push(mi(i18n::s().new_file, move |this, window, cx| {
+        nodes.push(MenuNode::Sep);
+        nodes.push(mi(s.new_custom_file, move |this, window, cx| {
             this.close_context_menu(cx);
-            this.new_file(pane, window, cx);
+            this.open_new_file_dialog(pane, window, cx);
+        }));
+        let templates = discover_user_templates();
+        if !templates.is_empty() {
+            nodes.push(MenuNode::Sep);
+            nodes.extend(templates.into_iter().map(|template| {
+                mi(template.label, move |this, window, cx| {
+                    this.close_context_menu(cx);
+                    this.new_file_from_user_template(pane, template.path.clone(), window, cx);
+                })
+            }));
+        }
+        nodes.push(MenuNode::Sep);
+        nodes.push(mi(s.open_templates_folder, move |this, _, cx| {
+            this.close_context_menu(cx);
+            if let Some(dir) = ensure_user_templates_dir() {
+                this.new_tab_in(pane, cx);
+                this.navigate_in(pane, dir, cx);
+            } else {
+                this.set_notice(i18n::s().open_templates_failed.into(), cx);
+            }
         }));
         nodes
     }
@@ -825,8 +874,8 @@ impl Folio {
     /// `Some(j)` for the j-th row of the open flyout under root index `root`.
     fn menu_row(&self, node: &MenuNode, selected: bool, root: usize, sub: Option<usize>, cx: &Context<Self>) -> AnyElement {
         let t = theme();
-        // Unique per (root, sub) — flyouts never exceed 1023 rows.
-        let idx = root * 1024 + sub.map_or(0, |j| j + 1);
+        // Flyout rows are scoped to their own panel ID.
+        let idx = sub.unwrap_or(root);
         match node {
             MenuNode::Sep => div()
                 .my_1()
@@ -878,6 +927,7 @@ impl Folio {
                     div()
                         .flex_1()
                         .overflow_hidden()
+                        .when(sub.is_some(), |d| d.truncate())
                         .when(*danger, |d| d.text_color(rgb(0xff5f57)))
                         .child(label.clone()),
                 );
@@ -959,7 +1009,7 @@ impl Folio {
                     .enumerate()
                     .map(|(j, node)| self.menu_row(node, menu.sel_sub == Some(j), si, Some(j), cx))
                     .collect();
-                Some((off, rows))
+                Some((off, si, rows))
             }
             _ => None,
         });
@@ -988,8 +1038,15 @@ impl Folio {
                     .absolute()
                     .left(px(root_x))
                     .top(px(root_y))
-                    .child(div().relative().child(panel(root_rows)).when_some(flyout, |el, (off, rows)| {
-                        let fly = div().absolute().top(px(off)).child(panel(rows));
+                    .child(div().relative().child(panel(root_rows)).when_some(flyout, |el, (off, si, rows)| {
+                        let fly = div().absolute().top(px(off)).child(
+                            panel(rows)
+                                .id(("cmflyout", si))
+                                .max_w(px(230.0))
+                                .max_h((viewport.height - px(16.0)).max(px(0.0)))
+                                .overflow_y_scroll()
+                                .track_scroll(&menu.flyout_scroll),
+                        );
                         el.child(if flip { fly.right_full().mr(px(2.0)) } else { fly.left_full().ml(px(2.0)) })
                     })),
             )
@@ -1230,6 +1287,7 @@ impl Folio {
             target: None,
             nodes,
             open_sub: None,
+            flyout_scroll: ScrollHandle::new(),
             sel_root: None,
             sel_sub: None,
         });

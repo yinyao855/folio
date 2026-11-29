@@ -618,6 +618,7 @@ impl Folio {
             || self.server_dialog.is_some()
             || self.sidebar_menu.is_some()
             || self.group_dialog.is_some()
+            || self.new_file_dialog.is_some()
             || self.sort_menu.is_some()
             || self.ssh_ask;
         let tab = self.active_tab();

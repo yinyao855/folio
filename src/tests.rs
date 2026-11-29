@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::app::file_ops::plan_paste_items;
+use crate::app::file_ops::{plan_paste_items, rename_selection_end};
 use crate::fs_listing::{
     AnchorFallback, fallback_anchor, fingerprint, folder_size_lookup, folder_size_store,
     FolderWatcher, FsBatch, info_cache_insert, invalidate_path_caches, Lru, NatKey,
@@ -19,7 +19,7 @@ use crate::fs_ops::{
 use crate::keymap::{KeyAction, Keymap, pretty_keystroke};
 use crate::macos::run_with_deadline;
 use crate::model::{
-    BatchMode, BatchRename, ClipboardMode, ColumnWidths, Entry, FileClipboard, group_digits, group_entries_by_kind, menu_layout,
+    Action, BatchMode, BatchRename, ClipboardMode, ColumnWidths, Entry, FileClipboard, group_digits, group_entries_by_kind, menu_layout,
     MENU_ROW_H, MenuNode, mode_string, path_label, RowRef, SortKey, Tab, ViewMode,
 };
 use crate::prefs::{
@@ -30,7 +30,11 @@ use crate::preview::{
     pdf_meta, pdf_width_bucket, PreviewContent, ql_thumbnail, read_text_prefix,
     render_pdf_page_cg,
 };
-use crate::search::{FileIndex, fold_query, Frecency, IndexEntry, MAX_FRECENCY_BIAS, TopK};
+use crate::search::{command_matches, FileIndex, fold_query, Frecency, IndexEntry, MAX_FRECENCY_BIAS, TopK};
+use crate::templates::{
+    create_custom_file, create_file_from_bytes, create_file_from_user_template, unique_template_path,
+    NewFileKind,
+};
 
 #[test]
 fn run_with_deadline_kills_a_stalled_child() {
@@ -53,6 +57,148 @@ fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
+}
+
+#[test]
+fn builtin_ooxml_templates_are_valid_zip_packages() {
+    let root = scratch("ooxml-templates");
+    let packages: [(NewFileKind, &[&str]); 3] = [
+        (NewFileKind::Docx, &["word/document.xml", "word/_rels/document.xml.rels"]),
+        (NewFileKind::Xlsx, &[
+            "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml", "xl/styles.xml",
+        ]),
+        (NewFileKind::Pptx, &[
+            "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/presProps.xml",
+            "ppt/slides/slide1.xml", "ppt/slides/_rels/slide1.xml.rels",
+            "ppt/slideLayouts/slideLayout1.xml", "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            "ppt/slideMasters/slideMaster1.xml", "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+            "ppt/theme/theme1.xml",
+        ]),
+    ];
+    for (kind, parts) in packages {
+        assert!(kind.bytes().starts_with(b"PK\x03\x04"));
+        let path = root.join(format!("blank.{}", kind.ext()));
+        fs::write(&path, kind.bytes()).unwrap();
+        let test = Command::new("/usr/bin/unzip").arg("-t").arg(&path).output().unwrap();
+        assert!(test.status.success(), "{kind:?}: {}", String::from_utf8_lossy(&test.stdout));
+        let list = Command::new("/usr/bin/unzip").arg("-Z1").arg(&path).output().unwrap();
+        assert!(list.status.success());
+        let names = String::from_utf8(list.stdout).unwrap();
+        for part in ["[Content_Types].xml", "_rels/.rels"].into_iter().chain(parts.iter().copied()) {
+            assert!(names.lines().any(|name| name == part), "{kind:?} is missing {part}");
+        }
+    }
+    assert!(NewFileKind::Txt.bytes().is_empty());
+    assert!(NewFileKind::Md.bytes().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unique_template_path_increments_cleanly() {
+    let dir = scratch("template-suffixes");
+    assert_eq!(unique_template_path(&dir, "report.final", Some("docx")), dir.join("report.final.docx"));
+    fs::write(dir.join("report.final.docx"), "keep").unwrap();
+    std::os::unix::fs::symlink(dir.join("missing"), dir.join("report.final (2).docx")).unwrap();
+    assert_eq!(unique_template_path(&dir, "report.final", Some("docx")), dir.join("report.final (3).docx"));
+    fs::create_dir(dir.join("Makefile")).unwrap();
+    assert_eq!(unique_template_path(&dir, "Makefile", None), dir.join("Makefile (2)"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn create_from_template_and_user_template() {
+    let dir = scratch("create-templates");
+    let kind = NewFileKind::Docx;
+    let first = create_file_from_bytes(&dir, "Report", Some(kind.ext()), kind.bytes()).unwrap();
+    assert_eq!(first, dir.join("Report.docx"));
+    assert_eq!(fs::read(&first).unwrap(), kind.bytes());
+    let copy = create_file_from_user_template(&dir, &first).unwrap();
+    assert_eq!(copy, dir.join("Report (2).docx"));
+    assert_eq!(fs::read(copy).unwrap(), kind.bytes());
+    let source = dir.join("Makefile");
+    fs::write(&source, b"user template").unwrap();
+    let copy = create_file_from_user_template(&dir, &source).unwrap();
+    assert_eq!(copy, dir.join("Makefile (2)"));
+    assert_eq!(fs::read(copy).unwrap(), b"user template");
+
+    let custom = create_custom_file(&dir, "notes.XLSX").unwrap();
+    assert_eq!(custom, dir.join("notes.XLSX"));
+    assert_eq!(fs::read(custom).unwrap(), NewFileKind::Xlsx.bytes());
+    for name in ["main.rs", ".env", "keep spaces.txt "] {
+        let custom = create_custom_file(&dir, name).unwrap();
+        assert_eq!(custom, dir.join(name));
+        assert_eq!(fs::metadata(custom).unwrap().len(), 0);
+    }
+    assert_eq!(create_custom_file(&dir, "Report.docx").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&first).unwrap(), kind.bytes());
+    for invalid in ["", ".", "..", "sub/name", "name:part", &"中".repeat(86)] {
+        assert_eq!(create_custom_file(&dir, invalid).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    let start = std::sync::Barrier::new(6);
+    let paths: std::collections::HashSet<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..6).map(|n| {
+            let (dir, start) = (&dir, &start);
+            scope.spawn(move || {
+                start.wait();
+                let path = create_file_from_bytes(dir, "Concurrent", Some("txt"), &[n]).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), [n]);
+                path
+            })
+        }).collect();
+        workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+    });
+    assert_eq!(paths.len(), 6);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rename_selection_end_selects_stem_only() {
+    for (name, is_dir, end) in [
+        ("新建文本文档.txt", false, 6),
+        ("report.final.docx", false, 12),
+        (".env.local", false, 4),
+        ("Makefile", false, 8),
+        (".gitignore", false, 10),
+        ("file.", false, 5),
+        ("v1.0.release", true, 12),
+        ("", false, 0),
+    ] {
+        assert_eq!(rename_selection_end(name, is_dir), end, "{name}");
+    }
+}
+
+#[test]
+fn command_palette_matches_new_file_commands() {
+    for language in [crate::i18n::Language::En, crate::i18n::Language::ZhCn] {
+        set_active_prefs(Prefs { language, ..Prefs::default() });
+        assert!(matches!(command_matches("settings")[0].action, Action::OpenSettings));
+        for query in ["new folder", "新建文件夹"] {
+            assert!(matches!(command_matches(query)[0].action, Action::NewFolder), "{query}");
+        }
+        for query in ["new file", "new custom", "自定义文件"] {
+            assert!(matches!(command_matches(query)[0].action, Action::NewCustomFile), "{query}");
+        }
+        for (kind, queries) in [
+            (NewFileKind::Txt, ["new txt", "new text", "新建文本"]),
+            (NewFileKind::Md, ["new md", "new markdown", "新建 markdown"]),
+            (NewFileKind::Docx, ["new docx", "new word", "新建 word"]),
+            (NewFileKind::Xlsx, ["new xlsx", "new excel", "新建 excel"]),
+            (NewFileKind::Pptx, ["new pptx", "new ppt", "新建 ppt"]),
+        ] {
+            for query in queries {
+                let items = command_matches(query);
+                let first = &items[0];
+                assert!(matches!(first.action, Action::NewFromTemplate(found) if found == kind), "{query}");
+                assert!(first.title.contains(kind.label()));
+                assert_eq!(first.subtitle, crate::i18n::s().new_template_description);
+            }
+        }
+        for query in ["new doc", "docx", "nw docx"] {
+            assert!(matches!(command_matches(query)[0].action, Action::NewFromTemplate(NewFileKind::Docx)), "{query}");
+        }
+    }
+    set_active_prefs(Prefs::default());
 }
 
 #[test]

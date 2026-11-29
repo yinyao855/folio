@@ -16,6 +16,7 @@ use crate::fs_ops::{TransferItem, TransferKind};
 use crate::prefs::prefs;
 use crate::preview::FileInfo;
 use crate::sftp::SftpServer;
+use crate::templates::NewFileKind;
 use crate::theme::{Theme, theme};
 
 // Default column widths for the main listing; all are user-resizable.
@@ -212,6 +213,9 @@ pub(crate) enum Action {
     CopyDir,
     /// Open the Settings window.
     OpenSettings,
+    NewFolder,
+    NewFromTemplate(NewFileKind),
+    NewCustomFile,
     /// Inert (e.g. "path not found").
     None,
 }
@@ -379,6 +383,7 @@ pub(crate) struct ContextMenu {
     pub(crate) nodes: Vec<MenuNode>,
     /// Index of the root `Sub` whose flyout panel is open.
     pub(crate) open_sub: Option<usize>,
+    pub(crate) flyout_scroll: ScrollHandle,
     /// Highlighted root row (mouse hover or keyboard).
     pub(crate) sel_root: Option<usize>,
     /// Highlighted row inside the open flyout (`None` = focus in the root).
@@ -393,7 +398,7 @@ pub(crate) struct Rename {
     /// Text cursor (char index) within `text`.
     pub(crate) cursor: usize,
     /// Selection anchor (char index); `Some` and different from `cursor` means
-    /// that range is selected (starts as the whole name, like Finder).
+    /// that range is selected (initially the file stem or full folder name).
     pub(crate) anchor: Option<usize>,
 }
 
@@ -726,6 +731,8 @@ pub(crate) struct Tab {
     /// An item to scroll into view once the listing that contains it arrives
     /// (revealing a just-created file before its folder has re-listed).
     pub(crate) pending_reveal: Option<PathBuf>,
+    /// A newly created dotfile to keep visible while it is focused.
+    pub(crate) revealed_hidden: Option<PathBuf>,
     /// Successful paste destinations to select when the folder reloads.
     pub(crate) pending_select: Option<Vec<PathBuf>>,
     /// Last time this tab's list scrolled; drives the scrollbar's fade-out.
@@ -781,6 +788,7 @@ impl Tab {
             loading: false,
             reload_queued: false,
             pending_reveal: None,
+            revealed_hidden: None,
             pending_select: None,
             last_scroll: Instant::now(),
             scroll_epoch: 0,
@@ -881,6 +889,7 @@ impl Pane {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TextField {
     Group,
+    NewFile,
     Help,
     Batch,
     Rename,

@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use crate::i18n;
 use crate::config::{config_file, home_dir};
 use crate::model::{Action, display_path, PaletteItem};
+use crate::templates::NewFileKind;
 
 /// Split a path-like query into (base directory, partial trailing name).
 /// Handles `~`/`~/` expansion. A trailing `/` means "list this dir" (no partial).
@@ -407,26 +408,72 @@ pub(crate) fn find_score(q: &str, name: &str) -> Option<i32> {
     None
 }
 
-/// Built-in app commands whose name matches `q` (prefix or close typo), shown
-/// in the palette ahead of file results. Currently just "Settings".
+/// Built-in app commands, shown in the palette ahead of file results.
 pub(crate) fn command_matches(q: &str) -> Vec<PaletteItem> {
-    let ql = q.to_lowercase();
-    let mut out = Vec::new();
-    let aliases = ["settings", "preferences", "config", i18n::s().settings];
-    let hit = aliases
-        .iter()
-        .any(|a| a.starts_with(&ql) || dice(&ql, a) >= 0.6);
-    if hit {
-        out.push(PaletteItem {
-            title: i18n::s().settings.to_string(),
-            subtitle: i18n::s().open_folio_settings.to_string(),
+    let q = q.trim().to_lowercase();
+    let s = i18n::s();
+    let mut matches = Vec::new();
+    let settings_aliases = ["settings", "preferences", "config", s.settings];
+    if settings_aliases.iter().any(|a| a.starts_with(&q) || dice(&q, a) >= 0.6) {
+        matches.push((0, PaletteItem {
+            title: s.settings.into(),
+            subtitle: s.open_folio_settings.into(),
             action: Action::OpenSettings,
             is_dir: false,
             title_hl: Vec::new(),
             subtitle_hl: Vec::new(),
-        });
+        }));
     }
-    out
+    if q.is_empty() {
+        return matches.into_iter().map(|(_, item)| item).collect();
+    }
+
+    let allow_fuzzy = q.chars().count() >= 3;
+    let mut add = |action, title: String, subtitle: &str, aliases: &[&str]| {
+        let score = aliases.iter().filter_map(|alias| {
+            let alias = alias.to_lowercase();
+            if alias == q {
+                Some(100_000)
+            } else if alias.starts_with(&q) {
+                Some(50_000)
+            } else if alias.contains(&q) {
+                Some(30_000)
+            } else if allow_fuzzy {
+                fuzzy_score(&q, &alias).map(|score| 10_000 + score).or_else(|| {
+                    let similarity = dice(&q, &alias);
+                    (similarity >= 0.6).then_some((similarity * 5_000.0) as i32)
+                })
+            } else {
+                None
+            }
+        }).max();
+        if let Some(score) = score {
+            matches.push((score, PaletteItem {
+                title,
+                subtitle: subtitle.into(),
+                is_dir: matches!(action, Action::NewFolder),
+                action,
+                title_hl: Vec::new(),
+                subtitle_hl: Vec::new(),
+            }));
+        }
+    };
+    add(Action::NewFolder, s.new_folder.into(), s.new_folder_description, &["new folder", "新建文件夹"]);
+    for kind in NewFileKind::ALL {
+        let aliases = match kind {
+            NewFileKind::Txt => ["new txt", "new text", "新建文本"],
+            NewFileKind::Md => ["new md", "new markdown", "新建 markdown"],
+            NewFileKind::Docx => ["new docx", "new word", "新建 word"],
+            NewFileKind::Xlsx => ["new xlsx", "new excel", "新建 excel"],
+            NewFileKind::Pptx => ["new pptx", "new ppt", "新建 ppt"],
+        };
+        let title = i18n::fmt_new_template_command(kind.label(), kind.ext());
+        add(Action::NewFromTemplate(kind), title, s.new_template_description, &aliases);
+    }
+    add(Action::NewCustomFile, s.new_custom_file.into(), s.new_custom_file_description,
+        &["new file", "new custom", "自定义文件", "新建文件"]);
+    matches.sort_by_key(|(score, _)| Reverse(*score));
+    matches.into_iter().map(|(_, item)| item).collect()
 }
 
 pub(crate) fn match_score(partial: &str, name: &str) -> i32 {

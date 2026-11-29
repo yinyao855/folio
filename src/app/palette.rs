@@ -340,7 +340,7 @@ impl Folio {
         static_scrollbar_thumb(&self.palette_scroll)
     }
 
-    fn activate_selection(&mut self, cx: &mut Context<Self>) {
+    fn activate_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.palette_items.get(self.selected) else {
             return;
         };
@@ -368,6 +368,19 @@ impl Folio {
                     self.open_settings_tab(cx);
                 } else {
                     open_settings_window(cx);
+                }
+            }
+            Action::NewFolder | Action::NewFromTemplate(_) | Action::NewCustomFile => {
+                self.close_palette(cx);
+                let pane = self.active_pane;
+                if self.tab(pane).settings {
+                    self.set_notice(i18n::s().new_item_requires_folder.into(), cx);
+                    return;
+                }
+                match action {
+                    Action::NewFolder => self.new_folder(pane, window, cx),
+                    Action::NewFromTemplate(kind) => self.new_file_from_template(pane, kind, window, cx),
+                    _ => self.open_new_file_dialog(pane, window, cx),
                 }
             }
             Action::None => {}
@@ -452,6 +465,9 @@ impl Folio {
         if self.ssh_ask || self.server_dialog.is_some() {
             return None;
         }
+        if self.new_file_dialog.is_some() {
+            return Some(TextField::NewFile);
+        }
         if self.group_dialog.is_some() {
             return Some(TextField::Group);
         }
@@ -491,6 +507,7 @@ impl Folio {
         let end = |s: &str| (s.to_string(), s.chars().count());
         match f {
             TextField::Group => end(self.group_dialog.as_deref().unwrap_or("")),
+            TextField::NewFile => self.new_file_dialog.as_ref().map(|(_, name)| end(name)).unwrap_or_default(),
             TextField::Help => end(self.shortcut_help.as_deref().unwrap_or("")),
             TextField::Batch => self
                 .batch_rename
@@ -514,10 +531,20 @@ impl Folio {
     /// Type `s` at the field's cursor (replacing its selection), with the
     /// same side effects as typing it key by key.
     pub(super) fn field_insert(&mut self, f: TextField, s: &str, cx: &mut Context<Self>) {
-        if s.is_empty() || s.chars().any(char::is_control) {
+        let insertable = !s.is_empty() && !s.chars().any(char::is_control);
+        if !insertable && f != TextField::NewFile {
             return;
         }
         match f {
+            TextField::NewFile => {
+                if let Some((_, name)) = &mut self.new_file_dialog {
+                    if insertable {
+                        name.push_str(s);
+                    }
+                    // Composition can remove text even when it inserts nothing.
+                    self.check_new_file_name(cx);
+                }
+            }
             TextField::Group => {
                 if let Some(g) = self.group_dialog.as_mut() {
                     g.push_str(s);
@@ -564,6 +591,11 @@ impl Folio {
             TextField::Group => {
                 if let Some(g) = self.group_dialog.as_mut() {
                     pop(g);
+                }
+            }
+            TextField::NewFile => {
+                if let Some((_, name)) = &mut self.new_file_dialog {
+                    pop(name);
                 }
             }
             TextField::Help => {
@@ -816,6 +848,25 @@ impl Folio {
         let ks = &ev.keystroke;
         let cmd = ks.modifiers.platform;
         let key = ks.key.as_str();
+
+        if self.new_file_dialog.is_some() {
+            match key {
+                "escape" => self.close_new_file_dialog(cx),
+                "enter" => self.submit_new_file_dialog(window, cx),
+                "backspace" => {
+                    self.field_delete_before(TextField::NewFile, 1);
+                    self.check_new_file_name(cx);
+                    cx.notify();
+                }
+                "v" if cmd => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.field_insert(TextField::NewFile, &text, cx);
+                    }
+                }
+                _ => {} // Typed characters arrive via the text input handler.
+            }
+            return;
+        }
 
         if self.conflict_dialog.is_some() {
             if key == "escape" {
@@ -1175,7 +1226,7 @@ impl Folio {
 
         match key {
             "escape" => self.close_palette(cx),
-            "enter" => self.activate_selection(cx),
+            "enter" => self.activate_selection(window, cx),
             "down" => self.move_selection(1, cx),
             "up" => self.move_selection(-1, cx),
             // Left/Right move the text cursor. Option jumps by word; Shift
@@ -1429,9 +1480,9 @@ impl Folio {
                                     )),
                             ),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.selected = i;
-                        this.activate_selection(cx);
+                        this.activate_selection(window, cx);
                     }))
                     .into_any_element()
             })
@@ -1471,6 +1522,7 @@ impl Folio {
         let enter_label = match self.palette_items.get(self.selected).map(|i| &i.action) {
             Some(Action::Open(_, true)) => i18n::s().open_folder,
             Some(Action::Open(_, false)) => i18n::s().open_file,
+            Some(Action::NewFolder | Action::NewFromTemplate(_) | Action::NewCustomFile) => i18n::s().create,
             Some(_) => i18n::s().run,
             None => i18n::s().open,
         };

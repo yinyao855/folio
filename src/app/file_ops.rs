@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::{fs, io};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -36,6 +37,10 @@ use crate::model::{
 use crate::prefs::prefs;
 use crate::preview::{gather_info, INFO_CACHE, PREVIEW_CACHE};
 use crate::sftp::{sftp_delete, sftp_rename};
+use crate::templates::{
+    create_custom_file, create_file_from_bytes, create_file_from_user_template,
+    custom_filename_error, NewFileKind,
+};
 use crate::theme::theme;
 use crate::ui_widgets::modal_backdrop;
 use super::Folio;
@@ -91,6 +96,16 @@ pub(crate) fn plan_paste_items(srcs: &[PathBuf], dest_dir: &Path, kind: Transfer
     plan
 }
 
+pub(crate) fn rename_selection_end(name: &str, is_dir: bool) -> usize {
+    if !is_dir {
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            if !stem.is_empty() && !ext.is_empty() {
+                return stem.chars().count();
+            }
+        }
+    }
+    name.chars().count()
+}
 
 impl Folio {
 
@@ -108,16 +123,228 @@ impl Folio {
     }
 
     pub(super) fn new_file(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_file_from_template(pane, NewFileKind::Txt, window, cx);
+    }
+
+    pub(super) fn new_file_from_template(
+        &mut self,
+        pane: usize,
+        kind: NewFileKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.tab(pane).remote.is_some() {
             self.new_remote_item(pane, false, cx);
             return;
         }
-        let path = unique_child(&self.tab(pane).current_dir, i18n::s().untitled_file);
-        if fs::File::create(&path).is_ok() {
-            self.push_undo(UndoOp::Created(vec![path.clone()]));
-            self.refresh_pane(pane, cx);
-            self.reveal_and_rename(pane, path, window, cx);
+        let stem = kind.default_stem().to_string();
+        let (ext, bytes) = (kind.ext(), kind.bytes());
+        self.create_local_file(pane, true, window, cx, move |dir| {
+            create_file_from_bytes(dir, &stem, Some(ext), bytes)
+        });
+    }
+
+    pub(super) fn new_file_from_user_template(
+        &mut self,
+        pane: usize,
+        template: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_local_file(pane, true, window, cx, move |dir| {
+            create_file_from_user_template(dir, &template)
+        });
+    }
+
+    fn create_local_file(
+        &mut self,
+        pane: usize,
+        rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        create: impl FnOnce(&Path) -> io::Result<PathBuf> + Send + 'static,
+    ) {
+        let tab = self.tab(pane);
+        let dir = tab.current_dir.clone();
+        let scroll = tab.scroll_handle.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { create(&dir) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let path = match result {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let s = i18n::s();
+                        let message = if err.kind() == io::ErrorKind::AlreadyExists {
+                            s.name_already_here
+                        } else {
+                            s.new_file_failed
+                        };
+                        this.set_notice(message.into(), cx);
+                        return;
+                    }
+                };
+                this.push_undo(UndoOp::Created(vec![path.clone()]));
+                // A slow copy can outlive the tab or directory that started it.
+                let Some(tab) = this.panes.get(pane).map(|p| p.active_tab()) else { return };
+                if !Rc::ptr_eq(&tab.scroll_handle.0, &scroll.0)
+                    || path.parent() != Some(tab.current_dir.as_path())
+                {
+                    return;
+                }
+                let reveal = this.active_pane == pane;
+                if reveal {
+                    let tab = this.tab_mut(pane);
+                    tab.find_query = None;
+                    tab.find_results.clear();
+                    tab.content_hits = None;
+                    tab.content_for = None;
+                    tab.pending_reveal = Some(path.clone());
+                    tab.revealed_hidden = path.file_name()
+                        .filter(|name| name.as_encoded_bytes().starts_with(b"."))
+                        .map(|_| path.clone());
+                }
+                this.refresh_pane(pane, cx);
+                if reveal && rename {
+                    this.reveal_and_rename(pane, path, window, cx);
+                } else if reveal {
+                    this.reveal_in_pane(pane, path, cx);
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn open_new_file_dialog(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab(pane).remote.is_some() {
+            self.set_notice(i18n::s().new_custom_file_local_only.into(), cx);
+            return;
         }
+        self.active_pane = pane;
+        self.rename = None;
+        self.new_file_dialog = Some((pane, String::new()));
+        self.new_file_name_check = None;
+        self.new_file_name_check_task = None;
+        self.ime_marked = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    pub(super) fn close_new_file_dialog(&mut self, cx: &mut Context<Self>) {
+        self.new_file_dialog = None;
+        self.new_file_name_check = None;
+        self.new_file_name_check_task = None;
+        self.ime_marked = None;
+        cx.notify();
+    }
+
+    pub(super) fn check_new_file_name(&mut self, cx: &mut Context<Self>) {
+        self.new_file_name_check = None;
+        self.new_file_name_check_task = None;
+        let Some((pane, name)) = &self.new_file_dialog else { return };
+        if custom_filename_error(name).is_some() {
+            return;
+        }
+        let path = self.tab(*pane).current_dir.join(name);
+        self.new_file_name_check_task = Some(cx.spawn(async move |this, cx| {
+            let check = cx.background_spawn(async move { fs::symlink_metadata(path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let s = i18n::s();
+                this.new_file_name_check = Some(match check {
+                    Ok(_) => Err(s.name_already_here),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(_) => Err(s.new_name_check_failed),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn submit_new_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked.is_some() || self.new_file_name_check.is_some_and(|check| check.is_err()) {
+            return;
+        }
+        // Enter can arrive while the lookup is pending. create_new still
+        // checks the filename atomically on the worker.
+        let Some((pane, name)) = self.new_file_dialog.take_if(|(_, name)| {
+            custom_filename_error(name).is_none()
+        }) else {
+            return;
+        };
+        self.close_new_file_dialog(cx);
+        self.create_local_file(pane, false, window, cx, move |dir| create_custom_file(dir, &name));
+    }
+
+    pub(super) fn render_new_file_dialog(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let s = i18n::s();
+        let name = self.new_file_dialog.as_ref().map_or("", |(_, name)| name.as_str());
+        let error = if name.is_empty() {
+            None
+        } else {
+            custom_filename_error(name).or_else(|| self.new_file_name_check.and_then(Result::err))
+        };
+        let can_create = self.new_file_name_check == Some(Ok(()))
+            && self.ime_marked.is_none();
+        let shown = if name.is_empty() {
+            s.new_custom_file_placeholder.into()
+        } else {
+            format!("{name}│")
+        };
+        let input = div()
+            .px_3()
+            .py_2()
+            .overflow_hidden()
+            .rounded_md()
+            .bg(rgb(t.bg))
+            .border_1()
+            .border_color(rgb(if error.is_some() { RENAME_ERR_COLOR } else { t.accent }))
+            .text_color(rgb(if name.is_empty() { t.text_dim } else { t.text }))
+            .child(div().truncate().child(shown));
+        let cancel = div()
+            .id("new-file-cancel")
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(rgb(t.text))
+            .bg(rgb(t.hover))
+            .hover(|style| style.bg(rgb(t.selected)))
+            .child(s.cancel)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_new_file_dialog(cx)));
+        let create = div()
+            .id("new-file-create")
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .text_color(rgb(if can_create { 0xffffff } else { t.text_dim }))
+            .bg(rgb(if can_create { t.accent } else { t.hover }))
+            .child(s.create)
+            .when(can_create, |button| {
+                button.cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.submit_new_file_dialog(window, cx);
+                }))
+            });
+
+        modal_backdrop(cx.listener(|this, _, _, cx| this.close_new_file_dialog(cx))).child(
+            div()
+                .w(px(380.0))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .rounded_lg()
+                .bg(rgb(t.surface))
+                .border_1()
+                .border_color(rgb(t.border_strong))
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                .child(div().text_color(rgb(t.text)).child(s.new_custom_file_title))
+                .child(input)
+                .when_some(error, |card, message| {
+                    card.child(div().text_color(rgb(RENAME_ERR_COLOR)).child(message))
+                })
+                .child(div().flex().justify_end().gap_2().child(cancel).child(create)),
+        )
     }
 
     /// Scroll a freshly-created item into view, select it, and open the name
@@ -1037,8 +1264,13 @@ impl Folio {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Start with the whole name selected, like Finder.
-        let end = text.chars().count();
+        let tab = self.tab(pane);
+        let is_dir = if tab.remote.is_some() {
+            tab.entries.iter().any(|entry| entry.name == text && entry.is_dir)
+        } else {
+            fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+        };
+        let end = rename_selection_end(&text, is_dir);
         self.rename = Some(Rename {
             pane,
             path,

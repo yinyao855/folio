@@ -21,6 +21,7 @@ mod preview;
 mod search;
 mod settings;
 mod sftp;
+mod templates;
 mod theme;
 mod ui_widgets;
 #[cfg(test)]

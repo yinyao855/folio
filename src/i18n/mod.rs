@@ -387,6 +387,31 @@ pub(crate) struct Strings {
     pub(crate) new_tab: &'static str,
     pub(crate) new_file: &'static str,
     pub(crate) new_folder: &'static str,
+    pub(crate) new_menu: &'static str,
+    pub(crate) new_folder_item: &'static str,
+    pub(crate) new_text_doc: &'static str,
+    pub(crate) new_markdown_doc: &'static str,
+    pub(crate) new_word_doc: &'static str,
+    pub(crate) new_excel_doc: &'static str,
+    pub(crate) new_ppt_doc: &'static str,
+    pub(crate) new_custom_file: &'static str,
+    pub(crate) open_templates_folder: &'static str,
+    pub(crate) open_templates_failed: &'static str,
+    pub(crate) new_custom_file_title: &'static str,
+    pub(crate) new_custom_file_placeholder: &'static str,
+    pub(crate) new_custom_file_empty: &'static str,
+    pub(crate) new_custom_file_local_only: &'static str,
+    pub(crate) new_item_requires_folder: &'static str,
+    pub(crate) new_file_failed: &'static str,
+    pub(crate) new_name_check_failed: &'static str,
+    pub(crate) new_folder_description: &'static str,
+    pub(crate) new_template_description: &'static str,
+    pub(crate) new_custom_file_description: &'static str,
+    pub(crate) untitled_text: &'static str,
+    pub(crate) untitled_markdown: &'static str,
+    pub(crate) untitled_word: &'static str,
+    pub(crate) untitled_excel: &'static str,
+    pub(crate) untitled_ppt: &'static str,
     pub(crate) close_tab: &'static str,
     pub(crate) move_to_trash: &'static str,
     pub(crate) rename: &'static str,
@@ -674,6 +699,13 @@ pub(crate) fn favorite_display(slug: &str) -> &'static str {
         "music" => strings.music,
         "movies" => strings.movies,
         _ => strings.other,
+    }
+}
+
+pub(crate) fn fmt_new_template_command(label: &str, ext: &str) -> String {
+    match locale() {
+        Locale::En => format!("{} {label} (.{ext})", s().new_menu),
+        Locale::ZhCn => format!("{}{label}（.{ext}）", s().new_menu),
     }
 }
 

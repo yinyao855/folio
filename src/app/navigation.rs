@@ -12,7 +12,7 @@ use crate::config::{home_dir, save_last_dir, write_path_list};
 use crate::fs_listing::{
     AnchorFallback, clear_column_cache, dir_sig, DirSig, fallback_anchor, FAST_LOAD_BUDGET,
     forget_column_listing, FsBatch, invalidate_path_caches, Listing, read_entries,
-    read_entries_fast, validate_listing_caches,
+    read_entries_fast, validate_listing_caches, SHOW_HIDDEN,
 };
 use crate::fs_ops::unique_child;
 use crate::keymap::{char_byte, next_word_boundary, prev_word_boundary};
@@ -22,6 +22,24 @@ use crate::prefs::{apply_prefs, prefs};
 use crate::sftp::{sftp_batch, sftp_list, sftp_mkdir, sftp_touch, sftp_upload};
 use super::Folio;
 
+fn include_revealed_hidden(entries: &mut Vec<Entry>, path: Option<&Path>) {
+    let Some(path) = path else { return };
+    let Some(name) = path.file_name() else { return };
+    let name = name.to_string_lossy();
+    if entries.iter().any(|entry| entry.name == name) {
+        return;
+    }
+    if let Ok(metadata) = fs::metadata(path) {
+        entries.push(Entry {
+            name: name.into_owned(),
+            is_dir: metadata.is_dir(),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            loaded: true,
+        });
+    }
+}
 
 impl Folio {
 
@@ -43,7 +61,14 @@ impl Folio {
             self.reload_remote_pane(pane, cx);
             return;
         }
-        let dir = self.tab(pane).current_dir.clone();
+        let tab = self.tab(pane);
+        let dir = tab.current_dir.clone();
+        let revealed_hidden = tab.revealed_hidden.as_ref()
+            .filter(|path| {
+                !SHOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+                    && (tab.pending_reveal.as_ref() == Some(*path) || tab.anchor.as_ref() == Some(*path))
+            })
+            .cloned();
         ensure_dynamic_sidebar_icons(); // pick up newly-mounted volumes/cloud
         self.next_load_gen += 1;
         let gen = self.next_load_gen;
@@ -57,12 +82,13 @@ impl Folio {
 
         let slot: Arc<(Mutex<Option<Listing>>, Condvar)> = Arc::default();
         let fast = {
-            let (slot, d) = (slot.clone(), dir.clone());
+            let (slot, d, revealed) = (slot.clone(), dir.clone(), revealed_hidden.clone());
             cx.background_spawn(async move {
                 // Stamp the signature *before* reading so a change racing the
                 // read bumps it again and the poller catches it next tick.
                 let sig = dir_sig(&d);
-                let entries = read_entries_fast(&d);
+                let mut entries = read_entries_fast(&d);
+                include_revealed_hidden(&mut entries, revealed.as_deref());
                 *slot.0.lock().unwrap() = Some((sig, entries));
                 slot.1.notify_all();
             })
@@ -107,7 +133,11 @@ impl Folio {
             }
             // Fill full metadata in the background, then swap it in if still current.
             let d = dir.clone();
-            let full = cx.background_spawn(async move { read_entries(&d) }).await;
+            let full = cx.background_spawn(async move {
+                let mut entries = read_entries(&d);
+                include_revealed_hidden(&mut entries, revealed_hidden.as_deref());
+                entries
+            }).await;
             let _ = this.update(cx, |this, cx| {
                 if !this.load_is_current(pane, gen, &dir) {
                     return;
@@ -665,6 +695,7 @@ impl Folio {
             tab.selection.clear();
             tab.anchor = None;
             tab.pending_reveal = None;
+            tab.revealed_hidden = None;
             tab.pending_select = None;
             tab.col_chain.clear();
             tab.col_active = 0;
