@@ -1532,6 +1532,7 @@ thread_local! {
 /// where the drag began (#30). Hand gpui's view the missing mouse-up, far
 /// outside the window so it can't complete a click on any row.
 fn end_gpui_drag() {
+    crate::model::clear_drag_flags();
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
     let Some(view) = DRAG_VIEW.with(|v| v.borrow_mut().take()) else { return };
     let Some(window) = view.window() else { return };

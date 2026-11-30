@@ -117,6 +117,7 @@ pub(crate) fn rename_selection_end(name: &str, is_dir: bool) -> usize {
 impl Folio {
 
     pub(super) fn new_folder(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pane_has_tabs(pane) { return; }
         if self.tab(pane).remote.is_some() {
             self.new_remote_item(pane, true, cx);
             return;
@@ -194,7 +195,7 @@ impl Folio {
                 };
                 this.push_undo(UndoOp::Created(vec![path.clone()]));
                 // A slow copy can outlive the tab or directory that started it.
-                let Some(tab) = this.panes.get(pane).map(|p| p.active_tab()) else { return };
+                let Some(tab) = this.tab_opt(pane) else { return };
                 if !Rc::ptr_eq(&tab.scroll_handle.0, &scroll.0)
                     || path.parent() != Some(tab.current_dir.as_path())
                 {
@@ -373,6 +374,7 @@ impl Folio {
 
     /// Ask to move the current selection (or the focused item) to Trash.
     pub(super) fn request_delete(&mut self, pane: usize, cx: &mut Context<Self>) {
+        if !self.pane_has_tabs(pane) { return; }
         let mut paths: Vec<PathBuf> = self.tab(pane).selection.iter().cloned().collect();
         if paths.is_empty() {
             if let Some(a) = self.tab(pane).anchor.clone() {
@@ -575,7 +577,7 @@ impl Folio {
                     if let Some(dest_dir) = select_in {
                         let placed_paths: Vec<_> = out.placed.iter().map(|p| p.dest.clone()).collect();
                         for pane in &mut this.panes {
-                            let tab = pane.active_tab_mut();
+                            let Some(tab) = pane.tabs.get_mut(pane.active) else { continue };
                             if !tab.settings && tab.remote.is_none() && tab.current_dir == dest_dir {
                                 tab.pending_select = Some(placed_paths.clone());
                             }
@@ -1251,7 +1253,10 @@ impl Folio {
     /// the pane is remote, otherwise move locally. Dropped `ExternalPaths` are
     /// always local (from Finder or another pane), so remote = upload.
     pub(crate) fn drop_files(&mut self, pane: usize, dest_dir: PathBuf, srcs: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.tab(pane).remote.is_some() {
+        crate::model::clear_drag_flags();
+        self.drop_hover = None;
+        let Some(tab) = self.tab_opt(pane) else { return };
+        if tab.remote.is_some() {
             let locals: Vec<PathBuf> = srcs.into_iter().filter(|p| p.exists()).collect();
             if !locals.is_empty() {
                 self.upload_to_remote(pane, dest_dir, locals, cx);
@@ -1680,7 +1685,7 @@ impl Folio {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if pane < this.panes.len() {
+                if this.pane_has_tabs(pane) {
                     this.refresh_pane(pane, cx);
                 }
             });
@@ -1714,7 +1719,7 @@ impl Folio {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if pane < this.panes.len() {
+                if this.pane_has_tabs(pane) {
                     this.refresh_pane(pane, cx);
                 }
             });
@@ -1759,7 +1764,7 @@ impl Folio {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if pane < this.panes.len() {
+                if this.pane_has_tabs(pane) {
                     this.refresh_pane(pane, cx);
                 }
             });
@@ -1936,7 +1941,7 @@ impl Folio {
                     });
                 }
                 // Re-read the folder so freshly-materialized files lose the badge.
-                if this.tab(pane).current_dir == dir {
+                if this.tab_opt(pane).is_some_and(|t| t.current_dir == dir) {
                     this.refresh_pane(pane, cx);
                 } else {
                     cx.notify();
@@ -2011,8 +2016,7 @@ impl Folio {
                 // Still the live session, still looking at this folder?
                 let live = this.update(cx, |this, cx| {
                     let ok = this.cloud_sync_gen == sync_gen
-                        && pane < this.panes.len()
-                        && this.tab(pane).current_dir == dir;
+                        && this.tab_opt(pane).is_some_and(|t| t.current_dir == dir);
                     if !ok && this.cloud_sync_gen == sync_gen {
                         this.notice = None;
                         cx.notify();
@@ -2096,7 +2100,7 @@ impl Folio {
                 if let Some(e) = err.filter(|e| !e.is_empty()) {
                     this.remote_error = Some(e);
                 }
-                if this.tab(pane).current_dir == dir {
+                if this.tab_opt(pane).is_some_and(|t| t.current_dir == dir) {
                     this.refresh_pane(pane, cx);
                 } else {
                     cx.notify();
@@ -2304,7 +2308,7 @@ impl Folio {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if pane < this.panes.len() {
+                if this.pane_has_tabs(pane) {
                     this.refresh_pane(pane, cx);
                 }
             });

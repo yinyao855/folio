@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 
 use chrono::{DateTime, Local};
@@ -50,6 +50,14 @@ pub(crate) const RENAME_ERR_COLOR: u32 = 0xef4444;
 /// active", and the file-drop highlight must not appear during tab drags).
 /// Set by the chip's drag constructor; cleared on drop or when the drag ends.
 pub(crate) static TAB_DRAG_LIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static FOLDER_DRAG_LIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static DIR_DRAG_LIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn clear_drag_flags() {
+    TAB_DRAG_LIVE.store(false, Ordering::Relaxed);
+    FOLDER_DRAG_LIVE.store(false, Ordering::Relaxed);
+    DIR_DRAG_LIVE.store(false, Ordering::Relaxed);
+}
 
 /// The four resizable columns of the main listing.
 #[derive(Clone, Copy, PartialEq)]
@@ -938,6 +946,50 @@ impl Pane {
         }
     }
 
+    pub(crate) fn remove_tab(&mut self, index: usize) -> Option<Tab> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let removed = self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        Some(removed)
+    }
+
+    /// Keep one pane for the tab strip even when the workspace becomes empty.
+    pub(crate) fn close_tab(panes: &mut Vec<Self>, pane: usize, tab: usize) -> Option<Tab> {
+        let removed = panes.get_mut(pane)?.remove_tab(tab)?;
+        if panes.len() > 1 && panes[pane].tabs.is_empty() {
+            panes.remove(pane);
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn insert_folders(&mut self, index: usize, dirs: Vec<PathBuf>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let start = index.min(self.tabs.len());
+        self.active = start + dirs.len() - 1;
+        self.tabs.splice(start..start, dirs.into_iter().map(Tab::new));
+    }
+
+    /// An empty workspace receives the folders directly. Otherwise the right
+    /// pane receives them, creating it only for the first split.
+    pub(crate) fn split_folders(panes: &mut Vec<Self>, dirs: Vec<PathBuf>) -> Option<usize> {
+        if dirs.is_empty() {
+            return None;
+        }
+        if panes.len() == 1 && !panes[0].tabs.is_empty() {
+            panes.push(Self { tabs: Vec::new(), active: 0, widths: panes[0].widths });
+        }
+        let (index, right) = panes.iter_mut().enumerate().next_back()?;
+        right.insert_folders(right.tabs.len(), dirs);
+        Some(index)
+    }
+
     pub(crate) fn active_tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -964,6 +1016,12 @@ pub(crate) enum TextField {
 /// Payload for reordering a bookmark by drag: its index.
 #[derive(Clone, Copy)]
 pub(crate) struct BookmarkDrag(pub(crate) usize);
+
+#[derive(Clone)]
+pub(crate) struct FolderDrag {
+    pub(crate) path: PathBuf,
+    pub(crate) bookmark_index: Option<usize>,
+}
 
 /// Payload for a tab drag: which pane/tab is being dragged.
 #[derive(Clone, Copy)]

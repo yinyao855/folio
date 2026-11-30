@@ -57,6 +57,7 @@ impl Folio {
     /// Re-listing the folder already shown keeps its rows up until the new ones
     /// land, so a refresh never flickers.
     pub(crate) fn reload_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
+        if !self.pane_has_tabs(pane) { return; }
         // Remote (SFTP) tabs load over the network on a background thread.
         if self.tab(pane).remote.is_some() {
             self.reload_remote_pane(pane, cx);
@@ -172,7 +173,7 @@ impl Folio {
 
     /// Whether load `gen` of `dir` is still the one `pane` is waiting for.
     fn load_is_current(&self, pane: usize, gen: u64, dir: &Path) -> bool {
-        pane < self.panes.len() && self.tab(pane).load_gen == gen && self.tab(pane).current_dir == dir
+        self.tab_opt(pane).is_some_and(|t| t.load_gen == gen && t.current_dir == dir)
     }
 
     /// Swap in a load's cheap (no-stat) listing along with the folder
@@ -294,8 +295,7 @@ impl Folio {
     pub(super) fn sync_watches(&mut self) {
         let Some(w) = &self.watcher else { return };
         let mut dirs: Vec<PathBuf> = Vec::new();
-        for p in &self.panes {
-            let t = p.active_tab();
+        for t in self.panes.iter().filter_map(|p| p.tabs.get(p.active)) {
             if t.remote.is_some() {
                 continue;
             }
@@ -320,7 +320,7 @@ impl Folio {
         }
         let mut columns_changed = false;
         for pane in 0..self.panes.len() {
-            let tab = self.tab(pane);
+            let Some(tab) = self.tab_opt(pane) else { continue };
             if tab.remote.is_some() {
                 continue;
             }
@@ -368,7 +368,7 @@ impl Folio {
                 .background_spawn(async move { sftp_list(&s, &p, use_system) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if pane >= this.panes.len()
+                if !this.pane_has_tabs(pane)
                     || this.tab(pane).load_gen != gen
                     || this.tab(pane).current_dir != dir
                 {
@@ -408,7 +408,7 @@ impl Folio {
                 match result {
                     Ok(()) => {
                         this.remote_error = None;
-                        if pane < this.panes.len() {
+                        if this.pane_has_tabs(pane) {
                             this.reload_pane(pane, cx);
                         }
                     }
@@ -445,6 +445,7 @@ impl Folio {
         };
         let base = if is_dir { i18n::s().untitled_folder } else { i18n::s().untitled_file };
         let name = self.unique_remote_name(pane, base);
+        let scroll = self.tab(pane).scroll_handle.clone();
         let path = self.tab(pane).current_dir.join(&name);
         let remote_path = path.to_string_lossy().into_owned();
         let use_system = prefs().ssh_use_system;
@@ -461,7 +462,9 @@ impl Folio {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if pane >= this.panes.len() {
+                if this.tab_opt(pane).is_none_or(|tab| {
+                    !std::rc::Rc::ptr_eq(&tab.scroll_handle.0, &scroll.0) || path.parent() != Some(&tab.current_dir)
+                }) {
                     return;
                 }
                 match r {
@@ -538,6 +541,7 @@ impl Folio {
 
     /// Switch how a pane displays its items.
     pub(super) fn set_view(&mut self, pane: usize, mode: ViewMode, cx: &mut Context<Self>) {
+        if !self.pane_has_tabs(pane) { return; }
         self.active_pane = pane;
         self.tab_mut(pane).view = mode;
         // Gallery needs a focused item + its preview to show something at once.
@@ -567,9 +571,8 @@ impl Folio {
         let is_dir = path.is_dir();
         let dir = if is_dir { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_else(home_dir) };
         let pane = self.active_pane.min(self.panes.len() - 1);
-        if self.tab(pane).current_dir != dir || self.tab(pane).remote.is_some() || self.tab(pane).settings {
-            self.new_tab_in(pane, cx);
-            self.navigate_in(pane, dir, cx);
+        if self.tab_opt(pane).is_none_or(|t| t.current_dir != dir || t.remote.is_some() || t.settings) {
+            self.open_folder_tab_at(pane, usize::MAX, dir, cx);
         }
         if !is_dir {
             self.reveal_in_pane(pane, path, cx);
@@ -771,11 +774,16 @@ impl Folio {
 
     /// Navigate the active pane (used by the palette).
     pub(crate) fn navigate_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        self.navigate_in(self.active_pane, dir, cx);
+        if self.has_tabs() {
+            self.navigate_in(self.active_pane, dir, cx);
+        } else {
+            self.open_folder_tab_at(0, 0, dir, cx);
+        }
     }
 
     /// Go to the previous directory in a pane's history (the back arrow).
     pub(super) fn go_back(&mut self, pane: usize, cx: &mut Context<Self>) {
+        if !self.pane_has_tabs(pane) { return; }
         self.active_pane = pane;
         let tab = self.tab_mut(pane);
         if tab.hist_pos == 0 {
@@ -788,6 +796,7 @@ impl Folio {
 
     /// Go to the next directory in a pane's history (the forward arrow).
     pub(super) fn go_forward(&mut self, pane: usize, cx: &mut Context<Self>) {
+        if !self.pane_has_tabs(pane) { return; }
         self.active_pane = pane;
         let tab = self.tab_mut(pane);
         if tab.hist_pos + 1 >= tab.history.len() {

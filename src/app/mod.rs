@@ -5,7 +5,7 @@ mod context_menu;
 mod palette;
 mod preview_ui;
 mod sidebar;
-mod views;
+pub(crate) mod views;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -43,7 +43,7 @@ use crate::macos::{
 use crate::model::{
     BatchRename, ClipboardMode, ColumnWidths, ConfirmDropMove, ConflictDialog, ContextMenu, FileClipboard, FOLDER_KEY, format_size, Group, InfoPanel,
     items_label, PaletteItem, Pane, Rename, Resize, ScrollDrag, SidebarTarget, SPLIT_ANIM_MS, Tab,
-    TAB_DRAG_LIVE, TabDrag, TextField, TITLEBAR_H, ViewMode,
+    clear_drag_flags, DIR_DRAG_LIVE, FOLDER_DRAG_LIVE, FolderDrag, TAB_H, TAB_DRAG_LIVE, TabDrag, TextField, TITLEBAR_H, ViewMode,
 };
 use crate::prefs::{
     apply_prefs, prefs, PrefsGlobal, set_active_prefs, sort_key_from_name, sort_key_name,
@@ -63,6 +63,8 @@ use crate::ui_widgets::fps_overlay;
 pub(crate) struct Folio {
     pub(crate) panes: Vec<Pane>,
     active_pane: usize,
+    last_closed_dir: Option<PathBuf>,
+    hover_epoch: u64,
     last_folders_first: bool,
     last_show_hidden: bool,
     /// Left pane's width fraction when two panes are shown (0.2..0.8).
@@ -415,7 +417,7 @@ impl Folio {
                     this.panes
                         .iter()
                         .map(|p| {
-                            let t = p.active_tab();
+                            let t = p.tabs.get(p.active)?;
                             if t.remote.is_some() {
                                 return None;
                             }
@@ -447,7 +449,7 @@ impl Folio {
                         };
                         // Skip if the pane went away or navigated meanwhile, or
                         // is mid-load (its signature is re-stamped on landing).
-                        if pane >= this.panes.len() || this.tab(pane).current_dir != dir || this.tab(pane).loading {
+                        if !this.pane_has_tabs(pane) || this.tab(pane).current_dir != dir || this.tab(pane).loading {
                             continue;
                         }
                         match (this.tab(pane).dir_sig, root_sig) {
@@ -498,6 +500,7 @@ impl Folio {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |this, cx| {
+                    if !this.pane_has_tabs(0) { return; }
                     let (top, bottom) = {
                         let st = this.tab(0).scroll_handle.0.borrow();
                         let b = st.base_handle.bounds();
@@ -513,6 +516,7 @@ impl Folio {
                 });
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |this, cx| {
+                    if !this.pane_has_tabs(0) { return; }
                     eprintln!(
                         "[mq-sim] after 3s down: scrolled={:.0} selected={}",
                         this.current_scrolled(0),
@@ -527,6 +531,7 @@ impl Folio {
                 });
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |this, cx| {
+                    if !this.pane_has_tabs(0) { return; }
                     eprintln!(
                         "[mq-sim] after 3s up: scrolled={:.0} selected={}",
                         this.current_scrolled(0),
@@ -552,6 +557,8 @@ impl Folio {
         Self {
             panes: vec![Pane::new(dir)],
             active_pane: 0,
+            last_closed_dir: None,
+            hover_epoch: 0,
             last_folders_first: prefs().folders_first,
             last_show_hidden: prefs().show_hidden,
             split_ratio: 0.5,
@@ -669,6 +676,34 @@ impl Folio {
         self.panes[pane].active_tab_mut()
     }
 
+    pub(crate) fn has_tabs(&self) -> bool {
+        self.panes.iter().any(|p| !p.tabs.is_empty())
+    }
+
+    pub(crate) fn pane_has_tabs(&self, pane: usize) -> bool {
+        self.panes.get(pane).is_some_and(|p| !p.tabs.is_empty())
+    }
+
+    pub(crate) fn tab_opt(&self, pane: usize) -> Option<&Tab> {
+        let p = self.panes.get(pane)?;
+        p.tabs.get(p.active)
+    }
+
+    pub(crate) fn active_tab_opt(&self) -> Option<&Tab> {
+        self.tab_opt(self.active_pane)
+    }
+
+    pub(crate) fn hover_entry(&mut self, pane: usize, path: &Path, on: bool, cx: &mut Context<Self>) {
+        let current = self.hovered.as_ref().is_some_and(|(p, target)| *p == pane && target == path);
+        if current != on {
+            self.hovered = on.then(|| (pane, path.to_owned()));
+            if on {
+                self.hover_epoch = self.hover_epoch.wrapping_add(1);
+            }
+            cx.notify();
+        }
+    }
+
     fn active_tab(&self) -> &Tab {
         self.tab(self.active_pane)
     }
@@ -682,6 +717,12 @@ impl Folio {
             "ratio\t{}\nactive\t{}\npreview_w\t{}\n",
             self.split_ratio, self.active_pane, self.preview_w
         );
+        if !self.has_tabs() {
+            out.push_str("empty\n");
+            if let Some(dir) = &self.last_closed_dir {
+                out.push_str(&format!("last_closed_dir\t{}\n", dir.display()));
+            }
+        }
         for p in &self.panes {
             let locals: Vec<(usize, &Tab)> =
                 p.tabs.iter().enumerate().filter(|(_, t)| t.remote.is_none() && !t.settings).collect();
@@ -726,10 +767,14 @@ impl Folio {
         };
         let (mut ratio, mut active_pane) = (0.5f32, 0usize);
         let mut panes: Vec<Pane> = Vec::new();
+        let mut empty = false;
+        let mut last_closed_dir = None;
         let mut wanted_active: Vec<usize> = Vec::new();
         for line in text.lines() {
             let f: Vec<&str> = line.splitn(5, '\t').collect();
             match f.as_slice() {
+                ["empty"] => empty = true,
+                ["last_closed_dir", dir] => last_closed_dir = Some(PathBuf::from(dir)),
                 ["ratio", v] => ratio = v.parse().unwrap_or(0.5),
                 ["active", v] => active_pane = v.parse().unwrap_or(0),
                 ["preview_w", v] => {
@@ -766,6 +811,10 @@ impl Folio {
             }
         }
         kept.truncate(2);
+        if empty && kept.is_empty() {
+            self.last_closed_dir = last_closed_dir;
+            kept.push(Pane { tabs: Vec::new(), active: 0, widths: ColumnWidths::default() });
+        }
         if kept.is_empty() {
             return false;
         }
@@ -1094,15 +1143,14 @@ impl Folio {
     pub(crate) fn prewarm_icons(&self, cx: &mut Context<Self>) {
         let mut seen: HashSet<String> = HashSet::new();
         let mut jobs: Vec<(String, PathBuf)> = Vec::new();
-        for pane in &self.panes {
-            Self::prewarm_container_icons(&pane.active_tab().entries, cx);
+        for tab in self.panes.iter().filter_map(|p| p.tabs.get(p.active)) {
+            Self::prewarm_container_icons(&tab.entries, cx);
         }
         ICON_CACHE.with(|cache| {
             let cache = cache.borrow();
             let mut has_dir = false;
             // Warm icons for the active tab of every visible pane.
-            for pane in &self.panes {
-                let tab = pane.active_tab();
+            for tab in self.panes.iter().filter_map(|p| p.tabs.get(p.active)) {
                 for entry in &tab.entries {
                     if entry.is_dir {
                         has_dir = true;
@@ -1222,28 +1270,23 @@ impl Folio {
                 );
         }
 
-        // Right-edge split target — only present while a *tab* is being
-        // dragged, so it never blocks normal interaction and its border never
-        // shows up as a stray line during file drags.
-        if cx.has_active_drag() && TAB_DRAG_LIVE.load(Ordering::Relaxed) {
-            let new_pane = self.panes.len();
+        let can_split = self.panes.len() == 1 && self.has_tabs() && cx.has_active_drag()
+            && ((TAB_DRAG_LIVE.load(Ordering::Relaxed) && self.panes[0].tabs.len() > 1)
+                || FOLDER_DRAG_LIVE.load(Ordering::Relaxed) || DIR_DRAG_LIVE.load(Ordering::Relaxed));
+        if can_split {
+            let t = theme();
             row = row.child(
-                div()
-                    .id("split-zone")
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .w(relative(0.32))
-                    .border_l_2()
-                    .border_color(rgb(theme().border))
-                    .drag_over::<TabDrag>(|s, _, _, _| {
-                        s.bg(Theme::alpha(theme().accent, 0x33))
-                            .border_color(rgb(theme().accent))
-                    })
-                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                        this.move_tab(*drag, new_pane, 0, cx);
-                    })),
+                div().id("split-zone").absolute().top(px(TAB_H)).right_0().bottom_0().w(relative(0.24))
+                    .occlude().flex().items_center().justify_center()
+                    .bg(Theme::alpha(t.accent, 0x18)).border_l_2().border_color(Theme::alpha(t.accent, 0x66))
+                    .child(div().rounded_md().px_2().py_1().bg(rgb(t.surface)).text_color(rgb(t.text))
+                        .child(i18n::s().drop_to_split))
+                    .drag_over::<TabDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+                    .drag_over::<FolderDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+                    .drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+                    .on_drop(cx.listener(|this, drag: &TabDrag, _, cx| this.move_tab(*drag, 1, 0, cx)))
+                    .on_drop(cx.listener(|this, drag: &FolderDrag, _, cx| this.open_folder_in_split(drag.path.clone(), cx)))
+                    .on_drop(cx.listener(|this, drag: &gpui::ExternalPaths, _, cx| this.open_folders_in_split(drag.paths(), cx))),
             );
         }
         row
@@ -1387,7 +1430,7 @@ impl Render for Folio {
         self.ensure_waterfall_loaded(cx);
         // Leaving a Settings tab (focus was inside it): hand the keyboard back
         // to the browser, or keystrokes would go nowhere.
-        if !self.active_tab().settings {
+        if !self.active_tab_opt().is_some_and(|t| t.settings) {
             if let Some(sv) = &self.settings_view {
                 if sv.read(cx).focus.is_focused(window) {
                     window.focus(&self.focus);
@@ -1487,14 +1530,16 @@ impl Render for Folio {
                     this.toggle_palette(window, cx);
                 }
             }))
-            // Track column drags anywhere in the window so the cursor can leave
-            // the thin handle without dropping the resize.
+            // Finder drags arrive as ExternalPaths, including on the first mouse move.
+            .on_drag_move(cx.listener(|_, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
+                let has_dir = ev.drag(cx).paths().iter().any(|p| crate::fs_listing::cached_is_dir(p));
+                if DIR_DRAG_LIVE.swap(has_dir, Ordering::Relaxed) != has_dir {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let x = f64::from(ev.position.x) as f32;
                 let y = f64::from(ev.position.y) as f32;
-                // A press-then-move on a file row becomes a native OS drag (so
-                // files can be dropped into Finder or any other app).
-                this.maybe_start_os_drag(x, y, window, cx);
                 this.update_resize(x, cx);
                 this.update_scroll_drag(y, cx);
                 this.update_hbar_drag(x, cx);
@@ -1502,10 +1547,13 @@ impl Render for Folio {
                 this.update_divider(x, cx);
                 this.update_marquee(x, y, cx);
                 this.update_drop_hover(x, y, cx);
+                // Arm the native session after clearing flags from any previous drag.
+                this.maybe_start_os_drag(x, y, window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    clear_drag_flags();
                     this.drag_candidate = None;
                     this.end_resize();
                     this.end_scroll_drag(cx);
@@ -1579,10 +1627,12 @@ impl Render for Folio {
         }
 
         root = root.child(main_row);
-        root = root.child(self.render_footer(cx));
+        if self.has_tabs() {
+            root = root.child(self.render_footer(cx));
+        }
 
         // Terminal-mode command bar at the bottom.
-        if prefs().terminal {
+        if self.has_tabs() && prefs().terminal {
             root = root.child(self.render_terminal_bar(cx));
         }
 

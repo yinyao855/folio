@@ -13,7 +13,7 @@ use crate::fs_listing::column_entries;
 use crate::macos::{mq_log, ns_view_ptr, start_os_file_drag};
 use crate::model::{
     Column, ColumnWidths, Entry, Pane, Resize, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER,
-    ScrollDrag, Tab, TAB_DRAG_LIVE, TabDrag, ViewMode,
+    clear_drag_flags, DIR_DRAG_LIVE, FOLDER_DRAG_LIVE, ScrollDrag, Tab, TAB_DRAG_LIVE, TAB_H, TITLEBAR_H, TabDrag, ViewMode,
 };
 use crate::prefs::prefs;
 use crate::settings::Settings;
@@ -42,7 +42,7 @@ impl Folio {
         let Some(drag) = self.scroll_drag else {
             return;
         };
-        if drag.pane >= self.panes.len() {
+        if !self.pane_has_tabs(drag.pane) {
             return;
         }
         let state = self.tab(drag.pane).scroll_handle.0.borrow();
@@ -67,7 +67,7 @@ impl Folio {
     pub(super) fn end_scroll_drag(&mut self, cx: &mut Context<Self>) {
         // Releasing the thumb counts as the last scroll: starts the fade timer.
         if let Some(drag) = self.scroll_drag.take() {
-            if drag.pane < self.panes.len() {
+            if self.pane_has_tabs(drag.pane) {
                 self.mark_scrolled(drag.pane, cx);
             }
         }
@@ -150,7 +150,7 @@ impl Folio {
 
     pub(super) fn update_resize(&mut self, x: f32, cx: &mut Context<Self>) {
         if let Some(resize) = self.resize {
-            if resize.pane >= self.panes.len() {
+            if !self.pane_has_tabs(resize.pane) {
                 return;
             }
             let dx = x - resize.start_x;
@@ -230,12 +230,53 @@ impl Folio {
 
     /// Open a new tab in `pane`, starting in that pane's current directory.
     pub(super) fn new_tab_in(&mut self, pane: usize, cx: &mut Context<Self>) {
-        let dir = self.tab(pane).current_dir.clone();
-        let p = self.pane_mut(pane);
-        p.tabs.push(Tab::new(dir));
-        p.active = p.tabs.len() - 1;
+        let dir = self.tab_opt(pane).map(|tab| tab.current_dir.clone())
+            .or_else(|| self.last_closed_dir.clone().filter(|dir| dir.is_dir()))
+            .unwrap_or_else(home_dir);
+        self.open_folder_tab_at(pane, usize::MAX, dir, cx);
+    }
+
+    pub(super) fn open_folder_tab_at(&mut self, pane: usize, index: usize, dir: PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_tabs(pane, index, vec![dir], cx);
+    }
+
+    pub(super) fn open_external_folders_as_tabs(&mut self, pane: usize, index: usize, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let dirs = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+        self.open_folder_tabs(pane, index, dirs, cx);
+    }
+
+    fn open_folder_tabs(&mut self, pane: usize, index: usize, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        clear_drag_flags();
+        self.drop_hover = None;
+        let Some(p) = self.panes.get_mut(pane) else { return };
+        if dirs.is_empty() { return; }
+        p.insert_folders(index, dirs);
         self.active_pane = pane;
-        // Fill the new tab's metadata in the background.
+        self.save_session();
+        self.reload_pane(pane, cx);
+    }
+
+    pub(super) fn open_folder_in_split(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.split_folder_tabs(vec![dir], cx);
+    }
+
+    pub(super) fn open_folders_in_split(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let dirs = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+        self.split_folder_tabs(dirs, cx);
+    }
+
+    fn split_folder_tabs(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        clear_drag_flags();
+        self.drop_hover = None;
+        let previous = self.panes.len();
+        let Some(pane) = Pane::split_folders(&mut self.panes, dirs) else { return };
+        if previous < self.panes.len() {
+            self.split_ratio = 0.5;
+            self.split_epoch += 1;
+            self.collapse_anim = None;
+        }
+        self.active_pane = pane;
+        self.save_session();
         self.reload_pane(pane, cx);
     }
 
@@ -253,7 +294,7 @@ impl Folio {
         let p = self.pane_mut(pane);
         p.tabs.push(tab);
         p.active = p.tabs.len() - 1;
-        let tab_ix = p.active;
+        let scroll = p.active_tab().scroll_handle.clone();
         self.active_pane = pane;
         self.remote_error = None;
         cx.notify();
@@ -265,9 +306,12 @@ impl Folio {
                 .background_spawn(async move { sftp_home(&s, use_system) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if pane >= this.panes.len() || tab_ix >= this.panes[pane].tabs.len() {
-                    return;
-                }
+                // A drop can move this placeholder, or the user may close it
+                // and open another tab at the same index before SSH responds.
+                let Some((pane, tab_ix)) = this.panes.iter().enumerate().find_map(|(i, p)| {
+                    p.tabs.iter().position(|t| std::rc::Rc::ptr_eq(&t.scroll_handle.0, &scroll.0))
+                        .map(|tab| (i, tab))
+                }) else { return };
                 match home {
                     Ok(home) => {
                         let dir = PathBuf::from(&home);
@@ -278,14 +322,14 @@ impl Folio {
                             tab.history = vec![dir];
                             tab.hist_pos = 0;
                         }
-                        this.reload_pane(pane, cx);
+                        if this.panes[pane].active == tab_ix {
+                            this.reload_pane(pane, cx);
+                        }
                     }
                     Err(e) => {
                         // Drop the failed placeholder tab and reopen the editor
                         // pre-filled so the user can fix the settings and retry.
-                        if pane < this.panes.len() && tab_ix < this.panes[pane].tabs.len() {
-                            this.close_tab(pane, tab_ix, cx);
-                        }
+                        this.close_tab(pane, tab_ix, cx);
                         this.remote_error = Some(format!("{}: {e}", server.name));
                         this.edit_server(&server, cx);
                         cx.notify();
@@ -319,11 +363,10 @@ impl Folio {
 
     /// Select a tab in a pane.
     pub(super) fn select_tab(&mut self, pane: usize, tab: usize, cx: &mut Context<Self>) {
+        let Some(p) = self.panes.get_mut(pane) else { return };
+        if tab >= p.tabs.len() { return; }
+        p.active = tab;
         self.active_pane = pane;
-        let p = self.pane_mut(pane);
-        if tab < p.tabs.len() {
-            p.active = tab;
-        }
         cx.notify();
         self.prewarm_icons(cx);
         // Re-list it: a hidden tab isn't watched, so its folder may have
@@ -333,8 +376,6 @@ impl Folio {
         }
     }
 
-    /// Close a tab. Closing a pane's last tab removes the pane (collapsing the
-    /// split); closing the last tab of the last pane is a no-op.
     /// Open a copy of `tab` (same folder) right after it in the same pane.
     pub(super) fn duplicate_tab(&mut self, pane: usize, tab: usize, cx: &mut Context<Self>) {
         if pane >= self.panes.len() || tab >= self.panes[pane].tabs.len() {
@@ -366,35 +407,63 @@ impl Folio {
     }
 
     pub(super) fn close_tab(&mut self, pane: usize, tab: usize, cx: &mut Context<Self>) {
-        if pane >= self.panes.len() || tab >= self.panes[pane].tabs.len() {
-            return;
-        }
-        if self.panes[pane].tabs.len() > 1 {
-            let p = self.pane_mut(pane);
-            p.tabs.remove(tab);
-            if p.active >= p.tabs.len() {
-                p.active = p.tabs.len() - 1;
-            } else if tab < p.active {
-                p.active -= 1;
+        let previous = self.panes.len();
+        let was_active = self.panes.get(pane).is_some_and(|p| p.active == tab);
+        let Some(removed) = Pane::close_tab(&mut self.panes, pane, tab) else { return };
+        let collapsed = self.panes.len() < previous;
+        self.active_pane = self.active_pane.min(self.panes.len() - 1);
+
+        if collapsed || was_active {
+            self.rename = None;
+            self.context_menu = None;
+            self.sort_menu = None;
+            self.sidebar_menu = None;
+            self.hovered = None;
+            self.marquee = None;
+            self.drag_candidate = None;
+            self.drop_hover = None;
+            self.kb_pivot = None;
+            self.resize = None;
+            self.scroll_drag = None;
+            self.hbar_drag = None;
+            self.batch_rename = None;
+            self.confirm_delete = None;
+            self.confirm_drop_move = None;
+            self.conflict_dialog = None;
+            if self.new_file_dialog.is_some() {
+                self.close_new_file_dialog(cx);
             }
-        } else if self.panes.len() > 1 {
-            self.panes.remove(pane);
+        }
+        if collapsed {
             self.begin_collapse_anim(pane == 0);
             self.split_ratio = 0.5;
-        } else {
-            return; // last tab of the only pane — keep it
         }
-        if self.active_pane >= self.panes.len() {
-            self.active_pane = self.panes.len() - 1;
+        if !self.has_tabs() {
+            self.last_closed_dir = (!removed.settings && removed.remote.is_none()).then_some(removed.current_dir);
+            self.collapse_anim = None;
+            self.term_focused = false;
+            self.preview_req = self.preview_req.wrapping_add(1);
+            self.preview_for = None;
+            self.preview_last = None;
+            self.preview_loading = None;
+            crate::preview::media_hide();
+        } else if was_active {
+            // A hidden tab may have missed the result of its directory load.
+            let visible = pane.min(self.panes.len() - 1);
+            if !self.tab(visible).settings {
+                self.reload_pane(visible, cx);
+            }
         }
+        self.save_session();
         cx.notify();
     }
 
     /// Move a dragged tab to a destination pane at `to_index`. `to_pane ==
     /// panes.len()` means "create a new pane on the right" (the drag-to-split).
     pub(super) fn move_tab(&mut self, from: TabDrag, to_pane: usize, to_index: usize, cx: &mut Context<Self>) {
-        TAB_DRAG_LIVE.store(false, Ordering::Relaxed);
-        if from.pane >= self.panes.len() || from.tab >= self.panes[from.pane].tabs.len() {
+        clear_drag_flags();
+        self.drop_hover = None;
+        if !self.pane_has_tabs(from.pane) {
             return;
         }
         // Two panes max: a split-zone drop while the canvas is already split
@@ -412,18 +481,7 @@ impl Folio {
         if splitting && self.panes[from.pane].tabs.len() == 1 && self.panes.len() == 1 {
             return;
         }
-        let tab = self.panes[from.pane].tabs.remove(from.tab);
-        // Fix up the source pane's active index after removal.
-        {
-            let p = &mut self.panes[from.pane];
-            if !p.tabs.is_empty() {
-                if p.active >= p.tabs.len() {
-                    p.active = p.tabs.len() - 1;
-                } else if from.tab < p.active {
-                    p.active -= 1;
-                }
-            }
-        }
+        let Some(tab) = self.panes[from.pane].remove_tab(from.tab) else { return };
 
         if splitting {
             // New pane on the right with just this tab.
@@ -464,6 +522,15 @@ impl Folio {
         if self.active_pane >= self.panes.len() {
             self.active_pane = self.panes.len() - 1;
         }
+        // Load callbacks are keyed by pane. Moving a loading tab (or exposing
+        // a previously hidden tab) invalidates its original callback.
+        for pane in 0..self.panes.len() {
+            let tab = self.tab(pane);
+            if !tab.settings && (tab.loading || tab.listed.is_none()) {
+                self.reload_pane(pane, cx);
+            }
+        }
+        self.save_session();
         cx.notify();
         self.prewarm_icons(cx);
     }
@@ -743,7 +810,7 @@ impl Folio {
         let Some((pane, _, cur)) = self.marquee else {
             return;
         };
-        if pane >= self.panes.len() {
+        if !self.pane_has_tabs(pane) {
             return;
         }
         // Track external scrolls: re-derive selection + box from the live
@@ -821,6 +888,7 @@ impl Folio {
         let Some((pane, start, _)) = self.marquee else {
             return;
         };
+        if !self.pane_has_tabs(pane) { return; }
         if mq_log() {
             eprintln!("[mq] move ({x:.0},{y:.0})");
         }
@@ -899,9 +967,9 @@ impl Folio {
     /// the target actually changes.
     pub(super) fn update_drop_hover(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         if !cx.has_active_drag() {
-            TAB_DRAG_LIVE.store(false, Ordering::Relaxed);
+            clear_drag_flags();
         }
-        let next = if cx.has_active_drag() && !TAB_DRAG_LIVE.load(Ordering::Relaxed) {
+        let next = if cx.has_active_drag() && !TAB_DRAG_LIVE.load(Ordering::Relaxed) && !FOLDER_DRAG_LIVE.load(Ordering::Relaxed) {
             self.compute_drop_hover(x, y)
         } else {
             None
@@ -917,7 +985,7 @@ impl Folio {
     /// actual drop hitboxes (name cell = 12px row padding + name column).
     fn compute_drop_hover(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
         for pane in 0..self.panes.len() {
-            let tab = self.tab(pane);
+            let tab = self.tab_opt(pane)?;
             let (origin, size, scrolled) = {
                 let st = tab.scroll_handle.0.borrow();
                 let b = st.base_handle.bounds();
@@ -942,6 +1010,11 @@ impl Folio {
             }
             if w <= 1.0 || x < x0 || x >= x0 + w {
                 continue;
+            }
+            if self.panes.len() == 1 && DIR_DRAG_LIVE.load(Ordering::Relaxed)
+                && x >= x0 + w * 0.76 && y >= TITLEBAR_H + TAB_H
+            {
+                return None;
             }
             // Fine-grained folder targeting only in the List view.
             if tab.view != ViewMode::List || y < y0 || y >= y0 + h {
@@ -1004,7 +1077,8 @@ impl Folio {
 
         // Drag the whole selection if the pressed item is part of it; otherwise
         // just the pressed item.
-        let sel = &self.tab(pane).selection;
+        let Some(tab) = self.tab_opt(pane) else { return };
+        let sel = &tab.selection;
         let mut paths: Vec<PathBuf> = if sel.contains(&path) {
             sel.iter().cloned().collect()
         } else {
@@ -1013,6 +1087,7 @@ impl Folio {
         paths.sort();
 
         if let Some(view) = ns_view_ptr(window) {
+            DIR_DRAG_LIVE.store(paths.iter().any(|p| p.is_dir()), Ordering::Relaxed);
             start_os_file_drag(view, &paths);
         }
         cx.notify();

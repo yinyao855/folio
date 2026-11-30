@@ -94,7 +94,7 @@ impl Folio {
     /// Render one page of a PDF for the inspector pager in the background
     /// (once), recording the document's page count along the way.
     pub(super) fn ensure_pdf_page(&self, path: PathBuf, page: usize, cx: &mut Context<Self>) {
-        if !is_pdf(&path) || lookup_pdf_page(&path, page).is_some() {
+        if !self.has_tabs() || !is_pdf(&path) || lookup_pdf_page(&path, page).is_some() {
             return;
         }
         // Remote PDFs live in a downloaded temp copy; render pages from there
@@ -634,7 +634,7 @@ impl Folio {
             || self.sort_menu.is_some()
             || !self.jobs.is_empty()
             || self.ssh_ask;
-        let tab = self.active_tab();
+        let tab = self.active_tab_opt()?;
         if !prefs().preview || overlay || tab.settings || tab.remote.is_some() || tab.view == ViewMode::Gallery {
             return None;
         }
@@ -925,12 +925,13 @@ impl Folio {
     /// itself (Gallery, and Column view's preview column).
     pub(super) fn render_inspector(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = prefs();
-        let view = self.active_tab().view;
+        let tab = self.active_tab_opt()?;
+        let view = tab.view;
         let show_preview = p.preview && view != ViewMode::Gallery;
         if self.inspector_closed || (!show_preview && !p.info) || (p.preview && view == ViewMode::Columns) {
             return None;
         }
-        let sel = self.active_tab().anchor.clone()?;
+        let sel = tab.anchor.clone()?;
         let t = theme();
         let dragging = self.preview_drag.is_some();
         Some(

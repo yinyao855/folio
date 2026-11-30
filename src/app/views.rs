@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use crate::macos::{
 };
 use crate::model::{
     Column, ICON_W, path_label, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER, SidebarTarget,
-    SortKey, TAB_DRAG_LIVE, TAB_H, TabDrag, TabDragPreview, ViewMode,
+    FolderDrag, SortKey, TAB_DRAG_LIVE, TAB_H, TabDrag, TabDragPreview, ViewMode,
 };
 use crate::prefs::prefs;
 use crate::preview::lookup_preview;
@@ -29,6 +30,33 @@ use crate::ui_widgets::{
 };
 use super::Folio;
 
+thread_local! {
+    static GALLERY_PREVIEW_BOX: [Cell<(f32, f32)>; 2] = const { [const { Cell::new((0.0, 0.0)) }; 2] };
+}
+
+pub(crate) fn fit_gallery_preview_size(
+    img_w: f32, img_h: f32, avail_w: f32, avail_h: f32, max_side: f32,
+) -> (f32, f32) {
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (iw, ih) = (f64::from(img_w), f64::from(img_h));
+    let scale_w = f64::from(avail_w.min(max_side)) / iw;
+    let scale_h = f64::from(avail_h.min(max_side)) / ih;
+    let scale = scale_w.min(scale_h).max(0.0);
+    ((iw * scale) as f32, (ih * scale) as f32)
+}
+
+fn folder_tab_target<E: InteractiveElement>(el: E, pane: usize, index: usize, cx: &Context<Folio>) -> E {
+    el.drag_over::<FolderDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+        .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+        .on_drop(cx.listener(move |this, drag: &FolderDrag, _, cx| {
+            this.open_folder_tab_at(pane, index, drag.path.clone(), cx);
+        }))
+        .on_drop(cx.listener(move |this, drag: &ExternalPaths, _, cx| {
+            this.open_external_folders_as_tabs(pane, index, drag.paths(), cx);
+        }))
+}
 
 impl Folio {
 
@@ -578,6 +606,7 @@ impl Folio {
                     .hover(|s| s.bg(rgb(t.hover)))
                     .active(|s| s.bg(rgb(t.selected)))
                     // Drag this tab (live floating preview).
+                    .map(|el| folder_tab_target(el, pane, i, cx))
                     .on_drag(drag, move |_, _, _, cx| {
                         TAB_DRAG_LIVE.store(true, Ordering::Relaxed);
                         cx.new(|_| TabDragPreview {
@@ -639,6 +668,7 @@ impl Folio {
             .border_b_1()
             .border_color(rgb(t.border))
             // Dropping on empty strip space appends to this pane.
+            .map(|el| folder_tab_target(el, pane, usize::MAX, cx))
             .drag_over::<TabDrag>(|s, _, _, _| s.bg(rgb(theme().hover)))
             .on_drop(cx.listener(move |this, from: &TabDrag, _, cx| {
                 let len = this.pane(pane).tabs.len();
@@ -669,6 +699,20 @@ impl Folio {
     /// Render one pane: tab strip → path bar → column header → virtualized
     /// listing + scrollbar, plus the right-edge split drop zone.
     pub(super) fn render_pane(&self, pane: usize, cx: &Context<Self>) -> impl IntoElement {
+        if !self.pane_has_tabs(pane) {
+            let t = theme();
+            let s = i18n::s();
+            let canvas = div().flex_1().min_h_0().flex().flex_col().gap_2()
+                .items_center().justify_center()
+                .child(div().text_lg().child(s.no_open_tabs))
+                .child(div().text_center().text_color(rgb(t.text_muted)).child(s.no_open_tabs_hint))
+                .child(div().id("empty-new-tab").mt_2().px_3().py_1().rounded_md()
+                    .cursor_pointer().bg(rgb(t.selected)).hover(|s| s.bg(rgb(t.hover)))
+                    .child(s.new_tab_button)
+                    .on_click(cx.listener(move |this, _, _, cx| this.new_tab_in(pane, cx))));
+            return div().size_full().flex().flex_col().child(self.render_tab_strip(pane, cx))
+                .child(folder_tab_target(canvas, pane, 0, cx)).into_any_element();
+        }
         // A Settings tab: just the tab strip over the embedded Settings view.
         if let (true, Some(sv)) = (self.tab(pane).settings, self.settings_view.clone()) {
             let active = pane == self.active_pane && self.panes.len() > 1;
@@ -910,8 +954,8 @@ impl Folio {
                     ("file-list", pane),
                     item_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let Some(tab) = this.tab_opt(pane) else { return Vec::new() };
                         let widths = this.fitted_widths(pane);
-                        let tab = this.tab(pane);
                         let find_active = tab.find_query.is_some();
                         let has_parent = !find_active && prefs().show_parent && tab.parent_dir().is_some();
                         let base_dir = tab.current_dir.clone();
@@ -1089,16 +1133,8 @@ impl Folio {
                                             this.drag_candidate = Some((pane, dp.clone(), (x, y)));
                                         }
                                     }),
-                                    cx.listener(move |this, on: &bool, _, _| {
-                                        if *on {
-                                            this.hovered = Some((pane, hover_target.clone()));
-                                        } else if this
-                                            .hovered
-                                            .as_ref()
-                                            .is_some_and(|(hp, p)| *hp == pane && *p == hover_target)
-                                        {
-                                            this.hovered = None;
-                                        }
+                                    cx.listener(move |this, on: &bool, _, cx| {
+                                        this.hover_entry(pane, &hover_target, *on, cx);
                                     }),
                                 )
                                 .into_any_element(),
@@ -1161,7 +1197,7 @@ impl Folio {
                     ("icons", pane),
                     rows,
                     cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| {
-                        let tab = this.tab(pane);
+                        let Some(tab) = this.tab_opt(pane) else { return Vec::new() };
                         let find_active = tab.find_query.is_some();
                         let base_dir = tab.current_dir.clone();
                         let n = if find_active {
@@ -1186,7 +1222,9 @@ impl Folio {
                                 let selected = tab.selection.contains(&target);
                                 let ctx_active = this.is_ctx_target(&target);
                                 let is_cut = this.is_cut_path(&target);
-                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, is_cut, cell_w, cx));
+                                let hovered = this.hovered.as_ref().is_some_and(|(p, path)| *p == pane && *path == target);
+                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, is_cut,
+                                    cell_w, hovered, this.hover_epoch, cx));
                             }
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
                         }
@@ -1297,11 +1335,22 @@ impl Folio {
         // Top preview area (white page so documents stay readable).
         let preview: AnyElement = match &sel {
             Some(p) => match lookup_preview(p) {
-                Some(Some(handle)) => img(ImageSource::Render(handle))
-                    .max_w(px(560.0))
-                    .max_h(px(560.0))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some(Some(handle)) => {
+                    let (avail_w, avail_h) = GALLERY_PREVIEW_BOX.with(|b| b[pane].get());
+                    let size = handle.size(0);
+                    let (iw, ih) = (size.width.0 as f32, size.height.0 as f32);
+                    let (w, h) = fit_gallery_preview_size(iw, ih, avail_w - 16.0, avail_h - 16.0, 560.0);
+                    div()
+                        .max_w_full()
+                        .max_h_full()
+                        .when(avail_w > 0.0 && avail_h > 0.0, |el| el.w(px(w + 16.0)).h(px(h + 16.0)))
+                        .overflow_hidden()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(0xffffff))
+                        .child(img(ImageSource::Render(handle)).size_full().object_fit(ObjectFit::Contain))
+                        .into_any_element()
+                }
                 // Not ready yet or unavailable → show the file's large icon.
                 _ => icon_element_sized(p, false, 128.0),
             },
@@ -1343,7 +1392,10 @@ impl Folio {
                     .when(selected, |s| s.bg(rgb(t.selected)))
                     .hover(|s| s.bg(rgb(t.hover)))
                     .child(cloud_badged_icon(icon_element_sized(&target, is_dir, 44.0), cloud, 16.0))
-                    .child(div().w_full().truncate().text_xs().text_color(rgb(t.text_muted)).child(name))
+                    .child(div().w_full().truncate().text_center().text_xs().text_color(rgb(t.text_muted)).child(name))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
+                        this.drag_candidate = Some((pane, target.clone(), (f32::from(ev.position.x), f32::from(ev.position.y))));
+                    }))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         let mods = ev.modifiers();
                         if mods.platform {
@@ -1366,25 +1418,18 @@ impl Folio {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .max_w(px(600.0))
-                            .max_h(px(600.0))
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0xffffff))
-                            .child(preview),
-                    ),
+                div().relative().flex_1().min_h_0().w_full().overflow_hidden()
+                    .flex().items_center().justify_center().p_4()
+                    .child(gpui::canvas(move |bounds, window, _| {
+                        let available = (
+                            (f32::from(bounds.size.width) - 32.0).max(0.0),
+                            (f32::from(bounds.size.height) - 32.0).max(0.0),
+                        );
+                        if GALLERY_PREVIEW_BOX.with(|b| b[pane].replace(available)) != available {
+                            window.request_animation_frame();
+                        }
+                    }, |_, _, _, _| {}).absolute().inset_0())
+                    .child(preview),
             )
             .child(
                 div()
@@ -1480,7 +1525,7 @@ impl Folio {
 
     pub(super) fn update_hbar_drag(&mut self, x: f32, cx: &mut Context<Self>) {
         let Some((pane, start_x, start_scrolled)) = self.hbar_drag else { return };
-        if pane >= self.panes.len() {
+        if !self.pane_has_tabs(pane) {
             return;
         }
         let fw = self.fitted_widths(pane);

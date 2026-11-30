@@ -147,9 +147,10 @@ impl Folio {
 
     /// Default items shown when the query is empty: the available commands.
     fn default_commands(&self) -> Vec<PaletteItem> {
+        let Some(tab) = self.active_tab_opt() else { return Vec::new() };
         vec![PaletteItem {
             title: i18n::s().copy_current_directory.to_string(),
-            subtitle: self.active_tab().current_dir.to_string_lossy().into_owned(),
+            subtitle: tab.current_dir.to_string_lossy().into_owned(),
             action: Action::CopyDir,
             is_dir: true,
             title_hl: Vec::new(),
@@ -345,7 +346,8 @@ impl Folio {
                 }
             }
             Action::CopyDir => {
-                let text = self.active_tab().current_dir.to_string_lossy().into_owned();
+                let Some(tab) = self.active_tab_opt() else { return };
+                let text = tab.current_dir.to_string_lossy().into_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.close_palette(cx);
             }
@@ -360,7 +362,7 @@ impl Folio {
             Action::NewFolder | Action::NewFromTemplate(_) | Action::NewCustomFile => {
                 self.close_palette(cx);
                 let pane = self.active_pane;
-                if self.tab(pane).settings {
+                if self.tab_opt(pane).is_none_or(|t| t.settings) {
                     self.set_notice(i18n::s().new_item_requires_folder.into(), cx);
                     return;
                 }
@@ -422,9 +424,8 @@ impl Folio {
             PaletteAction::OpenNewTab => {
                 self.close_palette(cx);
                 let pane = self.active_pane;
-                self.new_tab_in(pane, cx);
                 let dir = if is_dir { path.clone() } else { parent() };
-                self.navigate_in(pane, dir, cx);
+                self.open_folder_tab_at(pane, usize::MAX, dir, cx);
                 if !is_dir {
                     self.reveal_in_pane(pane, path, cx);
                 }
@@ -474,10 +475,10 @@ impl Folio {
             return Some(TextField::Rename);
         }
         let p = self.active_pane;
-        if self.tab(p).editing_path.is_some() {
+        if self.tab_opt(p).is_some_and(|t| t.editing_path.is_some()) {
             return Some(TextField::Path(p));
         }
-        if self.tab(p).find_query.is_some() {
+        if self.tab_opt(p).is_some_and(|t| t.find_query.is_some()) {
             return Some(TextField::Find(p));
         }
         if self.term_focused && prefs().terminal {
@@ -656,10 +657,20 @@ impl Folio {
     /// Run a bound key action against the active pane.
     fn run_key_action(&mut self, action: KeyAction, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.active_pane;
-        let anchor = self.tab(pane).anchor.clone();
+        let anchor = self.tab_opt(pane).and_then(|t| t.anchor.clone());
         match action {
+            KeyAction::GoHome => self.navigate_to(home_dir(), cx),
+            KeyAction::GoDesktop => self.navigate_to(home_dir().join("Desktop"), cx),
+            KeyAction::GoDownloads => self.navigate_to(home_dir().join("Downloads"), cx),
+            KeyAction::GoDocuments => self.navigate_to(home_dir().join("Documents"), cx),
+            KeyAction::GoApplications => self.navigate_to(PathBuf::from("/Applications"), cx),
+            KeyAction::ShortcutHelp => {
+                self.shortcut_help = Some(String::new());
+                cx.notify();
+            }
             KeyAction::CommandPalette => self.toggle_palette(window, cx),
             KeyAction::NewTab => self.new_tab_in(pane, cx),
+            _ if !self.has_tabs() => {}
             KeyAction::CloseTab => {
                 let a = self.panes[pane].active;
                 self.close_tab(pane, a, cx);
@@ -791,11 +802,6 @@ impl Folio {
             KeyAction::ViewColumns => self.set_view(pane, ViewMode::Columns, cx),
             KeyAction::ViewGallery => self.set_view(pane, ViewMode::Gallery, cx),
             KeyAction::GoTo => self.begin_path_edit(pane, window, cx),
-            KeyAction::GoHome => self.navigate_in(pane, home_dir(), cx),
-            KeyAction::GoDesktop => self.navigate_in(pane, home_dir().join("Desktop"), cx),
-            KeyAction::GoDownloads => self.navigate_in(pane, home_dir().join("Downloads"), cx),
-            KeyAction::GoDocuments => self.navigate_in(pane, home_dir().join("Documents"), cx),
-            KeyAction::GoApplications => self.navigate_in(pane, PathBuf::from("/Applications"), cx),
             KeyAction::NextTab | KeyAction::PrevTab => {
                 let n = self.panes[pane].tabs.len();
                 if n > 1 {
@@ -805,10 +811,6 @@ impl Folio {
                 }
             }
             KeyAction::QuickLook => self.quick_look(pane),
-            KeyAction::ShortcutHelp => {
-                self.shortcut_help = Some(String::new());
-                cx.notify();
-            }
             KeyAction::PreviewScrollUp => self.scroll_preview(false, cx),
             KeyAction::PreviewScrollDown => self.scroll_preview(true, cx),
             KeyAction::PreviewZoomIn => self.zoom_pdf(1, cx),
@@ -881,7 +883,7 @@ impl Folio {
 
         // A Settings tab has no files to act on: only tab / window shortcuts
         // apply there (Settings' own fields stop the keys they consume).
-        if self.active_tab().settings && !self.palette_open {
+        if self.active_tab_opt().is_some_and(|t| t.settings) && !self.palette_open {
             if let Some(action) = keymap().action_for(&canon_keystroke(ks)) {
                 if matches!(
                     action,
@@ -966,13 +968,13 @@ impl Folio {
         }
 
         // While editing the path bar, keys feed the text field.
-        if self.active_tab().editing_path.is_some() {
+        if self.active_tab_opt().is_some_and(|t| t.editing_path.is_some()) {
             self.handle_path_edit_key(ev, cx);
             return;
         }
 
         // While the in-directory find bar is open, keys feed the filter.
-        if self.active_tab().find_query.is_some() {
+        if self.active_tab_opt().is_some_and(|t| t.find_query.is_some()) {
             self.handle_find_key(ev, cx);
             return;
         }
@@ -1016,6 +1018,7 @@ impl Folio {
             }
         }
         if !self.palette_open {
+            if !self.has_tabs() { return; }
             // Arrow keys move the selection within the active pane.
             if !cmd {
                 let pane = self.active_pane;
@@ -1861,6 +1864,7 @@ impl Folio {
         }
         let tab = self.tab(pane);
         let dir = if tab.is_finder_recents() { home_dir() } else { tab.current_dir.clone() };
+        let scroll = tab.scroll_handle.clone();
         let gen = {
             let tab = self.tab_mut(pane);
             tab.content_gen += 1;
@@ -1873,7 +1877,9 @@ impl Folio {
                 .background_spawn(async move { mdfind_content(&d, &t) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if pane >= this.panes.len() || this.tab(pane).content_gen != gen {
+                if this.tab_opt(pane).is_none_or(|tab| {
+                    tab.content_gen != gen || !std::rc::Rc::ptr_eq(&tab.scroll_handle.0, &scroll.0)
+                }) {
                     return;
                 }
                 let tab = this.tab_mut(pane);

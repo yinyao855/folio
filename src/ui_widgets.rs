@@ -15,7 +15,7 @@ use crate::fs_listing::cached_is_dir;
 use crate::keymap::char_byte;
 use crate::macos::{icon_element, icon_element_sized, sidebar_icon};
 use crate::model::{
-    BookmarkDrag, Column, ColumnWidths, display_path, format_date, format_size, ICON_W,
+    BookmarkDrag, FolderDrag, FOLDER_DRAG_LIVE, Column, ColumnWidths, display_path, format_date, format_size, ICON_W,
     kind_display_label, path_label, RENAME_ERR_COLOR, ROW_H, SidebarTarget, SortKey, TabDragPreview,
     TITLEBAR_H, TooltipView,
 };
@@ -90,6 +90,16 @@ pub(crate) fn header_cell(
         )
 }
 
+/// Keep the row's click and disclosure controls usable alongside folder drags.
+pub(crate) fn folder_drag_row(
+    row: gpui::Stateful<gpui::Div>, path: PathBuf, bookmark_index: Option<usize>, label: String,
+) -> gpui::Stateful<gpui::Div> {
+    row.on_drag(FolderDrag { path, bookmark_index }, move |_, _, _, cx| {
+        FOLDER_DRAG_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        cx.new(|_| TabDragPreview { label: label.clone() })
+    })
+}
+
 /// Build a sidebar nav item that navigates to `target`, and push it onto `items`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_nav(
@@ -113,6 +123,7 @@ pub(crate) fn push_nav(
     } else {
         path_str
     };
+    let drag_label = label.clone();
     let item = nav_item(
         label,
         tooltip,
@@ -125,6 +136,7 @@ pub(crate) fn push_nav(
         }),
         |_, _, _| {},
     );
+    let item = folder_drag_row(item, target, None, drag_label);
     items.push(item.into_any_element());
 }
 
@@ -163,6 +175,7 @@ pub(crate) fn push_volume_nav(
             this.eject_volume(eject_target.clone(), cx);
         }))
         .into_any_element();
+    let drag_label = label.clone();
     let item = nav_item_with(
         label,
         tooltip,
@@ -180,6 +193,7 @@ pub(crate) fn push_volume_nav(
         }),
         Some(eject),
     );
+    let item = folder_drag_row(item, target, None, drag_label);
     items.push(item.into_any_element());
 }
 
@@ -230,18 +244,28 @@ pub(crate) fn push_bookmark_nav(
     );
     // Drag a bookmark onto another to move it there.
     let drag_label = path_label(&target);
-    items.push(
-        div()
-            .id(("bm-drag", index))
-            .rounded_md()
-            .on_drag(BookmarkDrag(index), move |_, _, _, cx| cx.new(|_| TabDragPreview { label: drag_label.clone() }))
-            .drag_over::<BookmarkDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
-            .on_drop(cx.listener(move |this, from: &BookmarkDrag, _, cx| {
-                this.move_bookmark(from.0, index, cx);
-            }))
-            .child(item)
-            .into_any_element(),
-    );
+    let item = if is_dir {
+        folder_drag_row(item, target, Some(index), drag_label)
+    } else {
+        item.on_drag(BookmarkDrag(index), move |_, _, _, cx| {
+            cx.new(|_| TabDragPreview { label: drag_label.clone() })
+        })
+    };
+    items.push(item
+        .drag_over::<BookmarkDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+        .drag_over::<FolderDrag>(|s, from, _, _| {
+            if from.bookmark_index.is_some() { s.bg(Theme::alpha(theme().accent, 0x33)) } else { s }
+        })
+        .on_drop(cx.listener(move |this, from: &BookmarkDrag, _, cx| {
+            this.move_bookmark(from.0, index, cx);
+        }))
+        .on_drop(cx.listener(move |this, from: &FolderDrag, _, cx| {
+            crate::model::clear_drag_flags();
+            if let Some(src) = from.bookmark_index {
+                this.move_bookmark(src, index, cx);
+            }
+        }))
+        .into_any_element());
 }
 
 /// A group member row: click opens/navigates, right-click offers "Remove from
@@ -268,6 +292,7 @@ pub(crate) fn push_group_member(
     };
     let nav_target = target.clone();
     let right_target = target.clone();
+    let drag_label = label.clone();
     let item = nav_item(
         label,
         tooltip,
@@ -293,6 +318,7 @@ pub(crate) fn push_group_member(
             cx.stop_propagation();
         }),
     );
+    let item = item.when(is_dir, |row| folder_drag_row(row, target, None, drag_label));
     items.push(item.into_any_element());
 }
 
@@ -459,7 +485,7 @@ fn nav_item(
     collapsed: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_right: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     nav_item_with(label, tooltip, icon, key, active, collapsed, on_click, on_right, None)
 }
 
@@ -476,7 +502,7 @@ fn nav_item_with(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_right: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     trailing: Option<AnyElement>,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let t = theme();
     let mut base = div()
         .id(("nav", key))
@@ -744,6 +770,11 @@ pub(crate) fn file_row(
         .on_mouse_down(MouseButton::Right, on_right)
 }
 
+pub(crate) fn icon_label_overflow_px(name: &str, avail_w: f32) -> f32 {
+    let width: f32 = name.chars().map(|c| if c > '\u{2E7F}' { 12.5 } else { 6.8 }).sum();
+    (width - avail_w).max(0.0)
+}
+
 /// One cell in the Icons view: a large icon above a (truncated) name, with the
 /// same click / drag / drop / context-menu behavior as a list row.
 pub(crate) fn icon_cell(
@@ -755,6 +786,8 @@ pub(crate) fn icon_cell(
     ctx_active: bool,
     is_cut: bool,
     cell_w: f32,
+    is_hovered: bool,
+    hover_epoch: u64,
     cx: &Context<Folio>,
 ) -> AnyElement {
     let t = theme();
@@ -763,9 +796,32 @@ pub(crate) fn icon_cell(
     let ctx_t = target.clone();
     let click_t = target.clone();
     let hover_t = target.clone();
+    let opacity = entry_opacity(&name, is_cut, false);
+    let overflow = icon_label_overflow_px(&name, (cell_w - 16.0).max(20.0));
+    let label = div().w_full().text_xs().text_color(rgb(if is_dir { t.accent } else { t.text }));
+    let label = if is_hovered && overflow > 2.0 {
+        let dur_ms = (overflow / 35.0 * 1000.0 + 1400.0).clamp(2400.0, 9000.0) as u64;
+        label.overflow_hidden().child(
+            div().relative().flex().whitespace_nowrap().child(name).with_animation(
+                ("icon-marquee", hover_epoch),
+                Animation::new(Duration::from_millis(dur_ms)).repeat(),
+                move |el, t| {
+                    let progress = if t <= 0.60 {
+                        ((t - 0.15) / 0.45).clamp(0.0, 1.0)
+                    } else {
+                        ((1.0 - t) / 0.25).clamp(0.0, 1.0)
+                    };
+                    let eased = progress * progress * (3.0 - 2.0 * progress);
+                    el.left(px(-(overflow + 8.0) * eased))
+                },
+            ),
+        )
+    } else {
+        label.truncate().text_center().child(name)
+    };
     let mut cell = div()
         .id(SharedString::from(format!("cell:{}", target.to_string_lossy())))
-        .when_some(entry_opacity(&name, is_cut, false), |d, alpha| {
+        .when_some(opacity, |d, alpha| {
             d.opacity(alpha)
         })
         .flex_none()
@@ -783,16 +839,8 @@ pub(crate) fn icon_cell(
         // Instant press feedback (the click action lands on mouse-up).
         .active(|s| s.bg(rgb(t.selected)))
         // Track the hovered item so Enter renames the cell under the mouse.
-        .on_hover(cx.listener(move |this, on: &bool, _, _| {
-            if *on {
-                this.hovered = Some((pane, hover_t.clone()));
-            } else if this
-                .hovered
-                .as_ref()
-                .is_some_and(|(hp, p)| *hp == pane && *p == hover_t)
-            {
-                this.hovered = None;
-            }
+        .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+            this.hover_entry(pane, &hover_t, *on, cx);
         }))
         // Press records a drag candidate; moving past the threshold starts a
         // native OS drag (drop into Finder / other apps or back into Folio).
@@ -814,14 +862,7 @@ pub(crate) fn icon_cell(
                 .items_center()
                 .child(icon_element_sized(&target, is_dir, 52.0)),
         )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_xs()
-                .text_color(rgb(if is_dir { t.accent } else { t.text }))
-                .child(name),
-        )
+        .child(label)
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             this.click_entry(pane, click_t.clone(), is_dir, ev, cx);
         }))
@@ -888,6 +929,9 @@ pub(crate) fn column_row(
         .when(is_dir, |r| {
             r.child(div().flex_none().text_color(rgb(t.text_dim)).child("›"))
         })
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
+            this.drag_candidate = Some((pane, target.clone(), (f32::from(ev.position.x), f32::from(ev.position.y))));
+        }))
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             this.column_click(pane, col_index, click_t.clone(), is_dir, ev, cx);
         }))

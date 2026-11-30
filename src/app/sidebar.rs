@@ -1147,7 +1147,8 @@ impl Folio {
 
     /// Pin the current directory to bookmarks (no-op if already pinned).
     fn add_bookmark(&mut self, cx: &mut Context<Self>) {
-        let dir = self.active_tab().current_dir.clone();
+        let Some(tab) = self.active_tab_opt() else { return };
+        let dir = tab.current_dir.clone();
         self.bookmark_path(dir, cx);
     }
 
@@ -1228,7 +1229,7 @@ impl Folio {
         let name = path_label(&vol);
         let keep_active = self.active_pane;
         for pane in 0..self.panes.len() {
-            let t = self.tab(pane);
+            let Some(t) = self.tab_opt(pane) else { continue };
             if t.remote.is_none() && t.current_dir.starts_with(&vol) {
                 self.navigate_in(pane, home_dir(), cx);
             }
@@ -1390,10 +1391,11 @@ impl Folio {
             return;
         }
         // The waterfall is local-only; remote tabs have no cheap subdir listing.
-        if self.active_tab().remote.is_some() || self.active_tab().is_finder_recents() {
+        let Some(tab) = self.active_tab_opt() else { return };
+        if tab.remote.is_some() || tab.is_finder_recents() {
             return;
         }
-        let root = self.active_tab().current_dir.clone();
+        let root = tab.current_dir.clone();
         self.waterfall_prefetch(root, cx);
     }
 
@@ -1560,7 +1562,7 @@ impl Folio {
             } else {
                 div().w(px(12.0)).into_any_element()
             };
-            let row = row
+            let row = crate::ui_widgets::folder_drag_row(row, child.clone(), None, label.clone())
                 .pl(px(indent))
                 .child(tri)
                 .child(icon_element(child, true))
@@ -1594,8 +1596,7 @@ impl Folio {
     }
 
     pub(super) fn render_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let current = self.active_tab().current_dir.clone();
-        let current = current.as_path();
+        let current = self.active_tab_opt().map(|t| t.current_dir.as_path()).unwrap_or(Path::new(""));
         let collapsed = prefs().sidebar_collapsed;
         let mut items: Vec<AnyElement> = Vec::new();
         let mut key = 0usize;
@@ -1896,7 +1897,7 @@ impl Folio {
         }
 
         // --- Waterfall: an inline, expandable folder tree of the active dir ---
-        if prefs().waterfall && !collapsed && self.active_tab().remote.is_none() && !self.active_tab().is_finder_recents() {
+        if prefs().waterfall && !collapsed && self.active_tab_opt().is_some_and(|t| t.remote.is_none() && !t.is_finder_recents()) {
             self.render_waterfall(&mut items, &mut key, current, cx);
         }
 

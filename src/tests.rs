@@ -2115,3 +2115,67 @@ fn finder_favorites_distinguishes_denied_directory_and_file() {
     assert!(matches!(finder_favorites_in(&dir), Err(FinderFavoritesStatus::Unavailable)));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn icon_label_overflow_detects_long_ascii_and_cjk_names() {
+    use crate::ui_widgets::icon_label_overflow_px;
+    assert_eq!(icon_label_overflow_px("readme", 72.0), 0.0);
+    assert_eq!(icon_label_overflow_px("文档", 25.0), 0.0);
+    assert!(icon_label_overflow_px("annual-report-2026.pdf", 72.0) > 60.0);
+    assert!(icon_label_overflow_px("项目年度财务报告", 72.0) > 15.0);
+}
+
+#[test]
+fn gallery_preview_fit_clamps_within_viewport_preserving_aspect() {
+    use crate::app::views::fit_gallery_preview_size as fit;
+    assert_eq!(fit(1200.0, 600.0, 800.0, 120.0, 560.0), (240.0, 120.0));
+    assert_eq!(fit(600.0, 1200.0, 80.0, 500.0, 560.0), (80.0, 160.0));
+    assert_eq!(fit(1000.0, 500.0, 900.0, 900.0, 560.0), (560.0, 280.0));
+    assert_eq!(fit(100.0, 200.0, 20.0, -4.0, 560.0), (0.0, 0.0));
+    assert_eq!(fit(0.0, 0.0, 80.0, 80.0, 560.0), (0.0, 0.0));
+}
+
+#[test]
+fn closing_all_tabs_keeps_an_empty_pane_ready_for_folder_drops() {
+    use crate::model::Pane;
+    let mut panes = vec![Pane::new("/a".into())];
+    panes[0].insert_folders(1, vec!["/b".into(), "/c".into()]);
+    Pane::close_tab(&mut panes, 0, 0).unwrap();
+    assert_eq!(panes[0].active, 1);
+    assert_eq!(panes[0].active_tab().current_dir, Path::new("/c"));
+    Pane::close_tab(&mut panes, 0, 1).unwrap();
+    let last = Pane::close_tab(&mut panes, 0, 0).unwrap();
+    assert_eq!(panes.len(), 1);
+    let pane = &mut panes[0];
+    assert_eq!(last.current_dir, Path::new("/b"));
+    assert!(pane.tabs.is_empty());
+    assert_eq!(pane.active, 0);
+    assert!(pane.remove_tab(0).is_none());
+
+    pane.insert_folders(usize::MAX, vec!["/d".into()]);
+    pane.insert_folders(0, vec!["/e".into(), "/f".into()]);
+    let order: Vec<_> = pane.tabs.iter().map(|t| t.current_dir.as_path()).collect();
+    assert_eq!(order, [Path::new("/e"), Path::new("/f"), Path::new("/d")]);
+    assert_eq!(pane.active, 1);
+}
+
+#[test]
+fn folder_split_drops_fill_empty_then_create_or_reuse_right_pane() {
+    use crate::model::Pane;
+    let mut panes = vec![Pane::new("/a".into())];
+    panes[0].remove_tab(0);
+    assert_eq!(Pane::split_folders(&mut panes, vec!["/b".into()]), Some(0));
+    assert_eq!(panes.len(), 1);
+    assert_eq!(Pane::split_folders(&mut panes, vec![]), None);
+    assert_eq!(panes.len(), 1);
+    assert_eq!(Pane::split_folders(&mut panes, vec!["/c".into(), "/d".into()]), Some(1));
+    assert_eq!(panes[1].active_tab().current_dir, Path::new("/d"));
+    assert_eq!(Pane::split_folders(&mut panes, vec!["/e".into()]), Some(1));
+    assert_eq!(panes.len(), 2);
+    assert_eq!(panes[0].active_tab().current_dir, Path::new("/b"));
+    assert_eq!(panes[1].tabs.len(), 3);
+    assert_eq!(panes[1].active_tab().current_dir, Path::new("/e"));
+    Pane::close_tab(&mut panes, 0, 0).unwrap();
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].active_tab().current_dir, Path::new("/e"));
+}
