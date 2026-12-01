@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,7 +12,7 @@ use crate::i18n;
 use crate::app::Folio;
 use crate::fs_listing::cached_is_dir;
 use crate::keymap::char_byte;
-use crate::macos::{icon_element, icon_element_sized, sidebar_icon};
+use crate::macos::{icon_element, sidebar_icon};
 use crate::model::{
     BookmarkDrag, FolderDrag, FOLDER_DRAG_LIVE, Column, ColumnWidths, display_path, format_date, format_size, ICON_W,
     kind_display_label, path_label, RENAME_ERR_COLOR, ROW_H, SidebarTarget, SortKey, TabDragPreview,
@@ -115,6 +114,7 @@ pub(crate) fn push_nav(
     *key += 1;
     let active = target.as_path() == current;
     let nav_target = target.clone();
+    let right_target = target.clone();
     // Tooltip: the friendly path (`~/Documents/Projects`). When expanded the
     // label is already visible, so lead with it for clarity.
     let path_str = display_path(&target);
@@ -134,7 +134,10 @@ pub(crate) fn push_nav(
         cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.navigate_to(nav_target.clone(), cx);
         }),
-        |_, _, _| {},
+        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            this.open_sidebar_menu(ev.position.x.into(), ev.position.y.into(), SidebarTarget::Folder(right_target.clone()), cx);
+            cx.stop_propagation();
+        }),
         None,
     );
     let item = folder_drag_row(item, target, None, drag_label);
@@ -810,6 +813,7 @@ pub(crate) fn icon_cell(
     pane: usize,
     name: String,
     target: PathBuf,
+    icon: AnyElement,
     is_dir: bool,
     selected: bool,
     ctx_active: bool,
@@ -886,7 +890,7 @@ pub(crate) fn icon_cell(
                 .h(px(56.0))
                 .flex()
                 .items_center()
-                .child(icon_element_sized(&target, is_dir, 52.0)),
+                .child(icon),
         )
         .child(label)
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -916,6 +920,7 @@ pub(crate) fn column_row(
     col_index: usize,
     name: &str,
     target: PathBuf,
+    icon: AnyElement,
     is_dir: bool,
     selected: bool,
     ctx_active: bool,
@@ -923,7 +928,6 @@ pub(crate) fn column_row(
     cx: &Context<Folio>,
 ) -> AnyElement {
     let t = theme();
-    let icon = icon_element(&target, is_dir);
     let click_t = target.clone();
     let ctx_t = target.clone();
     div()
@@ -1034,24 +1038,6 @@ pub(crate) fn fps_overlay() -> AnyElement {
             |el, _| el,
         )
         .into_any_element()
-}
-
-thread_local! {
-    /// Persistent vertical scroll handles for Column view, keyed by (pane,
-    /// column index) so each column keeps its scroll position across frames and
-    /// we can read its offset to draw a scrollbar thumb.
-    static COL_SCROLLS: RefCell<HashMap<(usize, usize), gpui::ScrollHandle>> =
-        RefCell::new(HashMap::new());
-}
-
-/// The persistent scroll handle for one Column-view column.
-pub(crate) fn col_scroll(pane: usize, col: usize) -> gpui::ScrollHandle {
-    COL_SCROLLS.with(|m| {
-        m.borrow_mut()
-            .entry((pane, col))
-            .or_insert_with(gpui::ScrollHandle::new)
-            .clone()
-    })
 }
 
 /// A minimal, non-interactive vertical scrollbar thumb for any tracked

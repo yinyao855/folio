@@ -21,7 +21,7 @@ use crate::preview::{
     cached_pdf_page, cached_preview, gather_info, img_el, insert_pdf_page, lookup_info, MediaField,
     lookup_pdf_count, lookup_pdf_page, lookup_preview, media_kind, PDF_COUNT_CACHE,
     PDF_INFLIGHT, PDF_META, pdf_meta, PDF_VIEW_W, pdf_width_bucket, PdfMeta, PREVIEW_CACHE,
-    preview_frame, preview_note, PREVIEW_PENDING, preview_placeholder, preview_stamp,
+    preview_frame, preview_note, preview_placeholder, preview_stamp,
     PREVIEW_W_DEFAULT, PreviewContent, remote_preview_temp, render_md_block, render_pdf_page,
     render_pdf_page_cg,
 };
@@ -51,12 +51,13 @@ impl Folio {
 
     /// Build a preview for `path` in the background (once), then repaint.
     /// `force` generates it even when the Preview pref is off (Gallery view).
-    pub(super) fn ensure_preview(&self, path: PathBuf, force: bool, cx: &mut Context<Self>) {
+    pub(super) fn ensure_preview(&mut self, path: PathBuf, force: bool, cx: &mut Context<Self>) {
         if (!force && !prefs().preview) || lookup_preview(&path).is_some() {
             return;
         }
-        // One QuickLook run per path at a time.
-        if !PREVIEW_PENDING.with(|s| s.borrow_mut().insert(path.clone())) {
+        // The debounce follows this window's selection. Another window can
+        // keep its own request alive if this one closes or changes selection.
+        if !self.gallery_pending.insert(path.clone()) {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -68,20 +69,23 @@ impl Folio {
                 .await;
             let still_focused = this
                 .update(cx, |this, _| {
-                    this.panes
+                    let focused = this.panes
                         .iter()
                         .flat_map(|p| p.tabs.iter())
-                        .any(|t| t.anchor.as_deref() == Some(path.as_path()))
+                        .any(|t| t.anchor.as_deref() == Some(path.as_path()));
+                    if !focused {
+                        this.gallery_pending.remove(&path);
+                    }
+                    focused
                 })
                 .unwrap_or(false);
             if !still_focused {
-                PREVIEW_PENDING.with(|s| s.borrow_mut().remove(&path));
                 return;
             }
             let p = path.clone();
             let img = cx.background_spawn(async move { build_preview(&p) }).await;
-            PREVIEW_PENDING.with(|s| s.borrow_mut().remove(&path));
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.gallery_pending.remove(&path);
                 PREVIEW_CACHE.with(|c| {
                     c.borrow_mut().insert(path, img);
                 });
@@ -273,9 +277,12 @@ impl Folio {
         }
         if self.inspector_closed {
             self.media_hide();
-        } else if let Some(path) = self.active_tab_opt().filter(|t| t.remote.is_none()).and_then(|t| t.anchor.clone()) {
-            self.request_preview(path.clone(), cx);
-            self.ensure_info(path, cx);
+        } else {
+            crate::macos::quick_look::close_if_visible();
+            if let Some(path) = self.active_tab_opt().filter(|t| t.remote.is_none()).and_then(|t| t.anchor.clone()) {
+                self.request_preview(path.clone(), cx);
+                self.ensure_info(path, cx);
+            }
         }
         cx.notify();
     }

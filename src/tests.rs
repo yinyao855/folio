@@ -2287,3 +2287,211 @@ fn folder_split_drops_fill_empty_then_create_or_reuse_right_pane() {
     assert_eq!(panes.len(), 1);
     assert_eq!(panes[0].active_tab().current_dir, Path::new("/e"));
 }
+
+#[test]
+fn space_preview_preferences_and_shortcuts_round_trip() {
+    use crate::config::{prefs_from_text, prefs_text};
+    use crate::prefs::SpacePreviewMode::{Inspector, QuickLook};
+
+    for legacy in ["preview=true\n", "space_preview=unknown\n"] {
+        assert_eq!(prefs_from_text(legacy).space_preview, Inspector);
+    }
+    for (mode, key, shifted) in [(Inspector, "inspector", QuickLook), (QuickLook, "quicklook", Inspector)] {
+        let text = prefs_text(&Prefs { space_preview: mode, ..Prefs::default() });
+        assert!(text.lines().any(|line| line == format!("space_preview={key}")));
+        let restored = prefs_from_text(&text).space_preview;
+        assert_eq!(restored.for_shortcut(false), mode);
+        assert_eq!(restored.for_shortcut(true), shifted);
+    }
+}
+
+#[test]
+fn icon_thumbnail_eligibility_and_cache_limits() {
+    use crate::icon_thumbnail::{eligible, IconThumbnails, ThumbnailKey};
+    for path in ["folder.png", "folder"] {
+        assert!(!eligible(Path::new(path), true));
+    }
+    for path in ["Folio.app", "archive.tar", "archive.ZIP", "archive.tar.gz", "disk.dmg"] {
+        assert!(!eligible(Path::new(path), false));
+    }
+    for path in ["photo.HEIC", "document.pdf", "clip.mov", "sheet.xlsx"] {
+        assert!(eligible(Path::new(path), false));
+    }
+
+    let mut cache = IconThumbnails::default();
+    let entry = Entry::unloaded("photo.jpg".into(), false);
+    let key = |i| ThumbnailKey::new(&PathBuf::from(format!("{i}.jpg")), &entry);
+    for i in 0..4 {
+        assert!(cache.reserve(&key(i)));
+        assert!(!cache.reserve(&key(i)));
+    }
+    assert!(!cache.reserve(&key(4)));
+    for i in 0..4 {
+        cache.complete(key(i), None);
+        assert!(!cache.reserve(&key(i)), "negative result should be cached");
+    }
+    for i in 4..257 {
+        assert!(cache.reserve(&key(i)));
+        cache.complete(key(i), None);
+    }
+    assert!(cache.reserve(&key(0)), "oldest entry should have been evicted");
+    assert!(!cache.reserve(&key(256)));
+    let mut changed = entry.clone();
+    changed.modified = Some(SystemTime::UNIX_EPOCH);
+    assert!(cache.reserve(&ThumbnailKey::new(Path::new("256.jpg"), &changed)));
+}
+
+#[test]
+fn window_cascade_offsets_and_wraps_on_its_display() {
+    use gpui::{point, px, size, Bounds};
+    let display = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+    let initial = Bounds::new(point(px(100.), px(50.)), size(px(1100.), px(720.)));
+    let next = crate::cascade_bounds(initial, display);
+    assert_eq!(next.origin, point(px(128.), px(78.)));
+    assert_eq!(next.size, initial.size);
+    let edge = Bounds::new(point(px(330.), px(170.)), initial.size);
+    assert_eq!(crate::cascade_bounds(edge, display).origin, display.origin);
+}
+
+#[test]
+fn dock_menu_orders_actions_and_preserves_unique_folder_payloads() {
+    use gpui::MenuItem;
+    use crate::{dock_menu_items, DockAction, NewWindow};
+    let s = crate::i18n::s();
+    let dir = scratch("dock-recents");
+    let recent: Vec<_> = (0..12).rev().map(|i| dir.join(i.to_string()).join("同名")).collect();
+    for path in &recent {
+        fs::create_dir_all(path).unwrap();
+    }
+    let file = dir.join("file");
+    fs::write(&file, "").unwrap();
+    let mut history = vec![dir.join("missing"), recent[0].clone(), file];
+    history.extend(recent.iter().cloned()); // duplicate newest, distinct folders with identical labels
+    let menu = dock_menu_items(&history, || panic!("unexpected fallback"));
+    assert_eq!(menu.len(), 16);
+    assert!(matches!(&menu[0], MenuItem::Action { name, action, .. }
+        if name.as_ref() == s.new_window && action.as_any().is::<NewWindow>()));
+    assert!(matches!(menu[2], MenuItem::Separator) && matches!(menu[5], MenuItem::Separator));
+    let payload = |i: usize| match &menu[i] {
+        MenuItem::Action { action, .. } => action.as_any().downcast_ref::<DockAction>().unwrap(),
+        _ => panic!("expected action"),
+    };
+    for (index, expected) in [(1, DockAction::Find), (3, DockAction::GoToFolder), (4, DockAction::Connect)] {
+        assert!(payload(index) == &expected);
+    }
+    for (i, path) in recent.iter().take(10).enumerate() {
+        assert!(payload(i + 6) == &DockAction::Folder(path.clone()));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dock_menu_uses_last_directory_when_no_recent_directory_survives() {
+    use crate::{dock_menu_items, DockAction};
+    use gpui::MenuItem;
+    let dir = scratch("dock-fallback");
+    for history in [vec![], vec![dir.join("missing")]] {
+        let menu = dock_menu_items(&history, || dir.clone());
+        assert_eq!(menu.len(), 7);
+        assert!(matches!(&menu[6], MenuItem::Action { action, .. }
+            if action.as_any().downcast_ref::<DockAction>() == Some(&DockAction::Folder(dir.clone()))));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quick_look_uses_visible_order_and_starts_at_the_anchor() {
+    let mut tab = Tab::new(PathBuf::from("/folder"));
+    tab.entries = ["z.txt", "a.txt", "b.txt", "m.txt"].map(|name| Entry::unloaded(name.into(), false)).into();
+    let paths = ["z.txt", "a.txt", "b.txt", "m.txt"].map(|name| tab.current_dir.join(name));
+    assert_eq!(tab.preview_items(|| tab.display_paths()), (vec![], 0));
+    tab.selection.insert(paths[2].clone());
+    assert_eq!(tab.preview_items(|| tab.display_paths()), (vec![paths[2].clone()], 0));
+    tab.anchor = Some(paths[2].clone());
+    for selection in [Default::default(), [paths[2].clone()].into()] {
+        tab.selection = selection;
+        assert_eq!(tab.preview_items(|| tab.display_paths()), (vec![paths[2].clone()], 0));
+    }
+    tab.find_query = Some("txt".into());
+    tab.find_results = vec![3, 2, 0];
+    assert_eq!(tab.preview_items(|| tab.display_paths()), (vec![paths[2].clone()], 0));
+
+    tab.selection = [paths[0].clone(), paths[2].clone(), paths[1].clone()].into();
+    tab.anchor = Some(paths[0].clone());
+    assert_eq!(tab.preview_items(|| tab.display_paths()), (vec![paths[2].clone(), paths[0].clone()], 1));
+    tab.find_results.clear();
+    assert_eq!(tab.preview_items(|| tab.display_paths()), (vec![], 0));
+}
+
+#[test]
+fn new_window_inspector_visibility_follows_space_preview_mode() {
+    use crate::prefs::SpacePreviewMode::{Inspector, QuickLook};
+
+    assert!(QuickLook.inspector_starts_closed());
+    assert!(!Inspector.inspector_starts_closed());
+}
+
+#[test]
+fn superseded_quick_look_show_and_sync_are_stale() {
+    use crate::macos::quick_look::Presentation;
+
+    let show = Presentation::next();
+    let sync = Presentation::current();
+    assert!(show.is_current() && sync.is_current());
+    let close = Presentation::next();
+    assert!(!show.is_current() && !sync.is_current());
+    assert!(close.is_current());
+    let reopen = Presentation::next();
+    assert!(!close.is_current() && reopen.is_current());
+}
+
+#[test]
+fn quick_look_steps_with_all_four_arrow_keys_and_clamps_at_each_end() {
+    use crate::macos::quick_look::{arrow_delta, arrow_index};
+    for (key, delta, next, end) in [
+        (123, (-1, 0), 1, 0), (124, (1, 0), 3, 3),
+        (126, (0, -1), 1, 0), (125, (0, 1), 3, 3),
+    ] {
+        assert_eq!(arrow_delta(key), Some(delta));
+        assert_eq!(arrow_index(delta, 2, 4), next);
+        assert_eq!(arrow_index(delta, end, 4), end);
+    }
+    assert_eq!(arrow_delta(49), None);
+}
+
+#[test]
+fn quick_look_source_rect_uses_clipped_points_and_view_orientation() {
+    use crate::macos::quick_look::source_rect;
+    use gpui::{point, px, size, Bounds};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let bounds = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    let view = NSRect::new(NSPoint::new(3., 5.), NSSize::new(400., 300.));
+    let mask = bounds(10., 20., 200., 100.);
+    let visible = bounds(5., 15., 30., 45.).intersect(&mask);
+    let screen = |mut rect: NSRect| {
+        rect.origin.x -= 500.;
+        rect.origin.y += 90.;
+        rect
+    };
+    for (flipped, y) in [(true, 115.), (false, 335.)] {
+        let expected = NSRect::new(NSPoint::new(-487., y), NSSize::new(25., 40.));
+        assert_eq!(source_rect(visible, view, flipped, screen), expected);
+        for hidden in [bounds(220., 30., 10., 20.), bounds(10., 30., 0., 20.)] {
+            assert_eq!(source_rect(hidden.intersect(&mask), view, flipped, screen), NSRect::ZERO);
+        }
+    }
+}
+
+#[test]
+fn closing_a_window_stops_its_idle_watcher() {
+    use futures::channel::mpsc::{unbounded, TryRecvError};
+    let (tx, mut rx) = unbounded();
+    let watcher = FolderWatcher::spawn(tx).expect("watcher");
+    drop(watcher);
+    let start = Instant::now();
+    while !matches!(rx.try_recv(), Err(TryRecvError::Closed)) {
+        assert!(start.elapsed() < Duration::from_secs(2), "idle watcher did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

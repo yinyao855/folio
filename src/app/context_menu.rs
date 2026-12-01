@@ -14,7 +14,7 @@ use crate::keymap::{KeyAction, keymap, pretty_keystroke};
 use crate::macos::{
     apps_for_file, cloud_kind, cloud_provider_name, cloudctl_path, collect_cloud_files, decode_icon,
     discover_script_actions, has_app_icon_cached, icon_tiff, installed_terminals, lookup_app_icon,
-    ns_view_ptr, pasteboard_file_paths, quick_look_paths, removebg_path, script_action_applies,
+    ns_view_ptr, pasteboard_file_paths, removebg_path, script_action_applies,
     show_share_picker, store_app_icon, ScriptAction,
 };
 use crate::model::{
@@ -260,14 +260,20 @@ impl Folio {
             .filter(|a| !a.is_palette())
             .filter_map(|a| km.get(*a).map(|b| (a.label().to_string(), pretty_keystroke(b))))
             .collect();
+        let quick_first = prefs().space_preview == crate::prefs::SpacePreviewMode::QuickLook;
+        let (inspector_key, quick_key) = if quick_first {
+            (i18n::s().shift_space_key, i18n::s().space_key)
+        } else {
+            (i18n::s().space_key, i18n::s().shift_space_key)
+        };
         rows.extend(
             [
                 (i18n::s().move_selection, "↑ ↓ ← →"),
                 (i18n::s().extend_selection, i18n::s().shift_arrows),
                 (i18n::s().first_last_item, "Home / End"),
                 (i18n::s().page_up_down, "PgUp / PgDn"),
-                (i18n::s().toggle_preview, i18n::s().space_key),
-                (i18n::s().system_quick_look, i18n::s().shift_space_key),
+                (i18n::s().toggle_preview, inspector_key),
+                (i18n::s().system_quick_look, quick_key),
                 if prefs().enter_opens { (i18n::s().open_selection, "↩") } else { (i18n::s().rename, "↩") },
                 (i18n::s().enclosing_folder, "⌫"),
                 (i18n::s().move_to_trash, "fn ⌫"),
@@ -410,6 +416,14 @@ impl Folio {
                     }
                 }));
             }
+            if is_dir && !many {
+                let dir = path.clone();
+                nodes.push(mi(i18n::s().open_in_new_window, move |this, _, cx| {
+                    this.close_context_menu(cx);
+                    let dir = dir.clone();
+                    cx.defer(move |cx| crate::open_folio_window(Some(dir), false, cx));
+                }));
+            }
             if !many {
                 nodes.push(MenuNode::Sub {
                     label: i18n::s().open_with.into(),
@@ -417,11 +431,15 @@ impl Folio {
                 });
             }
             {
-                let ts = targets.clone();
+                let clicked = path.clone();
                 let label = if many { i18n::fmt_quick_look_items(n) } else { i18n::s().quick_look.to_string() };
-                nodes.push(mi_hint(label, "␣", move |this, _, cx| {
+                let shortcut = if prefs().space_preview == crate::prefs::SpacePreviewMode::QuickLook { "␣" } else { "⇧␣" };
+                nodes.push(mi_hint(label, shortcut, move |this, window, cx| {
                     this.close_context_menu(cx);
-                    quick_look_paths(&ts);
+                    if !this.tab(pane).selection.contains(&clicked) {
+                        this.select_entry(pane, clicked.clone(), cx);
+                    }
+                    this.quick_look(pane, window, cx);
                 }));
             }
             push_menu_sep(&mut nodes);
@@ -767,6 +785,16 @@ impl Folio {
                 this.close_context_menu(cx);
                 this.open_path(pane, p.clone(), is_dir, cx);
             }));
+            if is_dir {
+                let dir = path.clone();
+                let server = self.tab(pane).remote.clone();
+                nodes.push(mi(i18n::s().open_in_new_window, move |this, _, cx| {
+                    this.close_context_menu(cx);
+                    let dir = dir.clone();
+                    let server = server.clone();
+                    cx.defer(move |cx| crate::build_folio_window(Some(dir), server, false, cx));
+                }));
+            }
             if !is_dir {
                 let p = path.clone();
                 nodes.push(mi(i18n::s().download_to_downloads, move |this, _, cx| {

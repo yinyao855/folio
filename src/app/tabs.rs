@@ -12,7 +12,7 @@ use crate::config::home_dir;
 use crate::fs_listing::column_entries;
 use crate::macos::{mq_log, ns_view_ptr, start_os_file_drag};
 use crate::model::{
-    Column, ColumnWidths, Entry, Pane, Resize, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER,
+    Column, ColumnWidths, Entry, GALLERY_STRIP_LEN, Pane, Resize, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER,
     clear_drag_flags, DIR_DRAG_LIVE, FOLDER_DRAG_LIVE, ScrollDrag, Tab, TAB_DRAG_LIVE, TAB_H, TITLEBAR_H, TabDrag, ViewMode,
 };
 use crate::prefs::prefs;
@@ -95,15 +95,7 @@ impl Folio {
             let tab = self.tab_mut(pane);
             tab.selection = paths[lo..=hi].iter().cloned().collect();
         }
-        let offset = usize::from(
-            self.tab(pane).find_query.is_none() && prefs().show_parent && self.tab(pane).parent_dir().is_some(),
-        );
-        let item = match self.tab(pane).view {
-            ViewMode::Icons => ni / self.icon_cols(pane),
-            _ => self.tab(pane).entry_row(ni) + offset,
-        };
-        self.tab(pane).scroll_handle.scroll_to_item(item, ScrollStrategy::Center);
-        self.mark_scrolled(pane, cx);
+        self.scroll_to_display_index(pane, ni, cx);
         self.focus_entry(pane, target, cx);
         // focus_entry set the anchor; keep the range we just built.
         cx.notify();
@@ -252,7 +244,7 @@ impl Folio {
         if dirs.is_empty() { return; }
         p.insert_folders(index, dirs);
         self.active_pane = pane;
-        self.save_session();
+        self.save_session(cx);
         self.reload_pane(pane, cx);
     }
 
@@ -276,7 +268,7 @@ impl Folio {
             self.collapse_anim = None;
         }
         self.active_pane = pane;
-        self.save_session();
+        self.save_session(cx);
         self.reload_pane(pane, cx);
     }
 
@@ -453,7 +445,7 @@ impl Folio {
                 self.reload_pane(visible, cx);
             }
         }
-        self.save_session();
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -462,7 +454,7 @@ impl Folio {
     pub(super) fn move_tab(&mut self, from: TabDrag, to_pane: usize, to_index: usize, cx: &mut Context<Self>) {
         clear_drag_flags();
         self.drop_hover = None;
-        if !self.pane_has_tabs(from.pane) {
+        if from.window != self.window.window_id() || !self.pane_has_tabs(from.pane) {
             return;
         }
         // Two panes max: a split-zone drop while the canvas is already split
@@ -529,7 +521,7 @@ impl Folio {
                 self.reload_pane(pane, cx);
             }
         }
-        self.save_session();
+        self.save_session(cx);
         cx.notify();
         self.prewarm_icons(cx);
     }
@@ -538,21 +530,13 @@ impl Folio {
 
     /// The paths shown in `pane`, in display order (respecting the find filter).
     pub(super) fn display_paths(&self, pane: usize) -> Vec<PathBuf> {
-        let tab = self.tab(pane);
-        let dir = &tab.current_dir;
-        if tab.find_query.is_some() {
-            tab.find_results
-                .iter()
-                .map(|&i| tab.entries[i].path(dir))
-                .collect()
-        } else {
-            tab.entries.iter().map(|e| e.path(dir)).collect()
-        }
+        self.tab(pane).display_paths()
     }
 
     /// Make `path` the inspector focus and load its preview/info.
     pub(super) fn focus_entry(&mut self, pane: usize, path: PathBuf, cx: &mut Context<Self>) {
         self.tab_mut(pane).anchor = Some(path.clone());
+        if pane == self.active_pane { self.quick_look_focus = None; }
         self.preview_page = 0;
         // Remote files aren't on the local disk, so QuickLook/PDF rendering
         // can't read them directly. Fetch a copy to a temp cache and preview
@@ -1143,6 +1127,7 @@ impl Folio {
         cx: &mut Context<Self>,
     ) {
         self.active_pane = pane;
+        self.tab_mut(pane).col_active = col_index;
         let mods = ev.modifiers();
         // Cmd-click: toggle this item in a multi-selection without navigating or
         // collapsing the columns to its right (Finder-style non-contiguous pick).
@@ -1151,7 +1136,7 @@ impl Folio {
             if !tab.selection.remove(&target) {
                 tab.selection.insert(target.clone());
             }
-            tab.anchor = tab.selection.iter().next().cloned();
+            tab.anchor = if tab.selection.contains(&target) { Some(target) } else { tab.selection.iter().next().cloned() };
             cx.notify();
             return;
         }
@@ -1208,8 +1193,8 @@ impl Folio {
                 let cols = self.icon_cols(pane) as i32;
                 self.arrow_grid(pane, dx + dy * cols, cx);
             }
-            // List & Gallery are 1-D: only up/down move.
-            _ => {
+            ViewMode::Gallery => self.arrow_grid(pane, dx + dy, cx),
+            ViewMode::List => {
                 if dy != 0 {
                     self.arrow_grid(pane, dy, cx);
                 }
@@ -1238,26 +1223,31 @@ impl Folio {
             tab.selection.clear();
             tab.selection.insert(target.clone());
         }
-        // Keep the row/cell visible (List uses a ".." offset; Icons rows of N).
-        let view = self.tab(pane).view;
-        let offset = usize::from(
-            self.tab(pane).find_query.is_none()
-                && prefs().show_parent
-                && self.tab(pane).parent_dir().is_some(),
-        );
-        let item = match view {
-            ViewMode::Icons => ni as usize / self.icon_cols(pane),
-            _ => self.tab(pane).entry_row(ni as usize) + offset,
-        };
-        self.tab(pane).scroll_handle.scroll_to_item(item, ScrollStrategy::Center);
-        // Keyboard scrolling shows the overlay scrollbar too.
-        self.mark_scrolled(pane, cx);
+        self.scroll_to_display_index(pane, ni as usize, cx);
         // Repaint now. Don't lean on the scrollbar fade ticker: its timer
         // shares GPUI's background thread pool, so if that pool is saturated
         // (e.g. by hung QuickLook calls) the ticker never fires and the new
         // selection doesn't show until something else (a mouse move) repaints.
         cx.notify();
         self.focus_entry(pane, target, cx);
+    }
+
+    pub(super) fn scroll_to_display_index(&mut self, pane: usize, index: usize, cx: &mut Context<Self>) {
+        let tab = self.tab(pane);
+        let row = match tab.view {
+            ViewMode::Gallery => {
+                let tab = self.tab_mut(pane);
+                let slot = index % GALLERY_STRIP_LEN;
+                tab.gallery_start = index - slot;
+                tab.gallery_scroll.scroll_to_item(slot);
+                return;
+            }
+            ViewMode::Icons => index / self.icon_cols(pane),
+            _ if tab.find_query.is_some() => index,
+            _ => tab.entry_row(index) + usize::from(prefs().show_parent && tab.parent_dir().is_some()),
+        };
+        tab.scroll_handle.scroll_to_item(row, ScrollStrategy::Center);
+        self.mark_scrolled(pane, cx);
     }
 
     /// Arrow navigation within the Column (Miller) view.
@@ -1270,8 +1260,11 @@ impl Folio {
         if dx < 0 {
             // Move focus to the parent column.
             if k > 0 {
-                self.tab_mut(pane).col_active = k - 1;
-                cx.notify();
+                let parent = &dirs[k - 1];
+                let entries = self.pane_column_entries(pane, parent, cx);
+                if let Some(idx) = entries.iter().position(|e| e.path(parent) == dirs[k]) {
+                    self.column_set(pane, k - 1, &dirs, idx, cx);
+                }
             }
             return;
         }
@@ -1321,7 +1314,9 @@ impl Folio {
             tab.col_active = k;
             tab.selection.clear();
             tab.selection.insert(target.clone());
+            tab.h_scroll.scroll_to_item(k);
         }
+        self.column_scrolls.borrow_mut().entry((pane, k)).or_default().scroll_to_item(idx);
         cx.notify();
         self.focus_entry(pane, target, cx);
     }

@@ -524,11 +524,14 @@ pub(crate) fn load_menu_style() -> MenuStyle {
 
 /// Persist preferences as `key=value` lines.
 pub(crate) fn save_prefs(p: &Prefs) {
-    let body = format!(
-        "preview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\n",
-        p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key()
-    );
-    write_config_file("prefs.txt", body);
+    write_config_file("prefs.txt", prefs_text(p));
+}
+
+pub(crate) fn prefs_text(p: &Prefs) -> String {
+    format!(
+        "preview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\nspace_preview={}\n",
+        p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key(), p.space_preview.key()
+    )
 }
 
 /// Persist the keymap as `action=keystroke` lines (empty = unbound).
@@ -634,52 +637,58 @@ pub(crate) fn load_keymap() -> Keymap {
 
 /// Load saved preferences over the defaults.
 pub(crate) fn load_prefs() -> Prefs {
+    config_file("prefs.txt").and_then(|f| fs::read_to_string(f).ok())
+        .map(|text| prefs_from_text(&text)).unwrap_or_default()
+}
+
+pub(crate) fn prefs_from_text(s: &str) -> Prefs {
     let mut p = Prefs::default();
-    if let Some(file) = config_file("prefs.txt") {
-        if let Ok(s) = fs::read_to_string(&file) {
-            for line in s.lines() {
-                let Some((k, v)) = line.split_once('=') else {
-                    continue;
-                };
-                let on = v.trim() == "true";
-                match k.trim() {
-                    "language" => {
-                        if let Some(language) = Language::from_key(v) {
-                            p.language = language;
-                        }
-                    }
-                    "preview" => p.preview = on,
-                    "preview_pages" => p.preview_pages = on,
-                    "info" => p.info = on,
-                    "show_parent" => p.show_parent = on,
-                    "sidebar_collapsed" => p.sidebar_collapsed = on,
-                    "recent_limit" => {
-                        if let Ok(n) = v.trim().parse::<usize>() {
-                            p.recent_limit = n.min(RECENTS_CAP);
-                        }
-                    }
-                    "palette_history" => p.palette_history = on,
-                    "groups_enabled" => p.groups_enabled = on,
-                    "show_filter_button" => p.show_filter_button = on,
-                    "show_fps" => p.show_fps = on,
-                    "script_actions" => p.script_actions = on,
-                    "ssh_use_system" => p.ssh_use_system = on,
-                    "ssh_configured" => p.ssh_configured = on,
-                    "waterfall" => p.waterfall = on,
-                    "show_hidden" => p.show_hidden = on,
-                    "settings_in_tab" => p.settings_in_tab = on,
-                    "double_click_folders" => p.double_click_folders = on,
-                    "enter_opens" => p.enter_opens = on,
-                    "group_by_kind" => p.group_by_kind = on,
-                    "folders_first" => p.folders_first = on,
-                    "palette_opacity" => {
-                        if let Ok(n) = v.trim().parse::<u8>() {
-                            p.palette_opacity = n.clamp(20, 100);
-                        }
-                    }
-                    _ => {}
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let on = v.trim() == "true";
+        match k.trim() {
+            "language" => {
+                if let Some(language) = Language::from_key(v) {
+                    p.language = language;
                 }
             }
+            "space_preview" => {
+                if let Some(mode) = crate::prefs::SpacePreviewMode::from_key(v) {
+                    p.space_preview = mode;
+                }
+            }
+            "preview" => p.preview = on,
+            "preview_pages" => p.preview_pages = on,
+            "info" => p.info = on,
+            "show_parent" => p.show_parent = on,
+            "sidebar_collapsed" => p.sidebar_collapsed = on,
+            "recent_limit" => {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    p.recent_limit = n.min(RECENTS_CAP);
+                }
+            }
+            "palette_history" => p.palette_history = on,
+            "groups_enabled" => p.groups_enabled = on,
+            "show_filter_button" => p.show_filter_button = on,
+            "show_fps" => p.show_fps = on,
+            "script_actions" => p.script_actions = on,
+            "ssh_use_system" => p.ssh_use_system = on,
+            "ssh_configured" => p.ssh_configured = on,
+            "waterfall" => p.waterfall = on,
+            "show_hidden" => p.show_hidden = on,
+            "settings_in_tab" => p.settings_in_tab = on,
+            "double_click_folders" => p.double_click_folders = on,
+            "enter_opens" => p.enter_opens = on,
+            "group_by_kind" => p.group_by_kind = on,
+            "folders_first" => p.folders_first = on,
+            "palette_opacity" => {
+                if let Ok(n) = v.trim().parse::<u8>() {
+                    p.palette_opacity = n.clamp(20, 100);
+                }
+            }
+            _ => {}
         }
     }
     p

@@ -5,6 +5,7 @@ mod config;
 mod fs_listing;
 mod fs_ops;
 mod i18n;
+mod icon_thumbnail;
 mod keymap;
 mod macos;
 mod model;
@@ -20,13 +21,13 @@ mod xml;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     actions, App, Application, Bounds, KeyBinding, Menu, MenuItem, prelude::*, px, size,
-    TitlebarOptions, WindowBounds, WindowOptions,
+    Context, Pixels, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 
 use crate::app::Folio;
@@ -48,9 +49,8 @@ use crate::theme::{
 
 pub(crate) const RECENTS_CAP: usize = 12;
 
-// Menu-bar actions. OpenSettings/Quit are app-level; the rest are dispatched to
-// the focused explorer window and handled in `Folio::render`'s root.
-actions!(folio, [OpenSettings, Quit]);
+// App-wide commands also work when Settings or no explorer has focus.
+actions!(folio, [NewWindow, OpenSettings, Quit]);
 actions!(
     folio,
     [
@@ -72,9 +72,98 @@ actions!(
     ]
 );
 
-thread_local! {
-    /// The main window's view, so the app-level ⌘, can open Settings in it.
-    static MAIN_VIEW: RefCell<Option<gpui::WeakEntity<Folio>>> = const { RefCell::new(None) };
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = folio, no_json)]
+enum DockAction {
+    Find,
+    GoToFolder,
+    Connect,
+    Folder(PathBuf),
+}
+
+#[derive(Default)]
+struct FolioWindows {
+    /// Most recently active explorer last, even when Settings has focus.
+    handles: Vec<WindowHandle<Folio>>,
+    /// All explorers share one on-disk restart snapshot.
+    saved_session: String,
+}
+impl gpui::Global for FolioWindows {}
+
+impl FolioWindows {
+    fn mark_active(&mut self, handle: WindowHandle<Folio>) {
+        self.handles.retain(|w| *w != handle);
+        self.handles.push(handle);
+    }
+}
+
+struct SidebarPins {
+    bookmarks: Vec<PathBuf>,
+    groups: Vec<model::Group>,
+}
+impl gpui::Global for SidebarPins {}
+
+struct FolderHistory {
+    recents: Vec<PathBuf>,
+    visits: search::VisitLog,
+}
+impl gpui::Global for FolderHistory {}
+
+fn active_folio(cx: &App) -> Option<WindowHandle<Folio>> {
+    cx.active_window().and_then(|w| w.downcast::<Folio>())
+        .or_else(|| cx.global::<FolioWindows>().handles.last().copied())
+}
+
+/// Native actions may arrive inside an update of the very window they target.
+fn with_active_folio(
+    cx: &mut App,
+    run: impl FnOnce(&mut Folio, &mut Window, &mut Context<Folio>) + 'static,
+) {
+    cx.defer(move |cx| {
+        if active_folio(cx).is_none() {
+            open_main_window(cx);
+        }
+        if let Some(handle) = active_folio(cx) {
+            cx.activate(true);
+            let _ = handle.update(cx, |view, window, cx| {
+                window.activate_window();
+                window.focus(&view.focus);
+                run(view, window, cx);
+            });
+        }
+    });
+}
+
+fn dock_menu_items(recents: &[PathBuf], last_dir: impl FnOnce() -> PathBuf) -> Vec<MenuItem> {
+    let s = i18n::s();
+    let mut items = vec![
+        MenuItem::action(s.new_window, NewWindow),
+        MenuItem::action(s.find_menu, DockAction::Find),
+        MenuItem::separator(),
+        MenuItem::action(s.go_to_folder, DockAction::GoToFolder),
+        MenuItem::action(s.connect_to_server_menu, DockAction::Connect),
+    ];
+    let mut seen = HashSet::new();
+    let mut folders: Vec<_> = recents.iter()
+        .filter(|path| seen.insert(*path) && path.is_dir())
+        .take(10).cloned().collect();
+    if folders.is_empty() {
+        let last = last_dir();
+        if last.is_dir() {
+            folders.push(last);
+        }
+    }
+    if !folders.is_empty() {
+        items.push(MenuItem::separator());
+        for path in folders {
+            items.push(MenuItem::action(model::path_label(&path), DockAction::Folder(path)));
+        }
+    }
+    items
+}
+
+fn refresh_dock_menu(cx: &mut App) {
+    cx.set_dock_menu(dock_menu_items(&cx.global::<FolderHistory>().recents, load_last_dir));
 }
 
 pub(crate) fn refresh_app_menus(cx: &mut App) {
@@ -91,6 +180,7 @@ pub(crate) fn refresh_app_menus(cx: &mut App) {
         Menu {
             name: strings.file_menu.into(),
             items: vec![
+                MenuItem::action(strings.new_window, NewWindow),
                 MenuItem::action(strings.new_tab, NewTab),
                 MenuItem::action(strings.new_folder, NewFolder),
                 MenuItem::separator(),
@@ -122,6 +212,7 @@ pub(crate) fn refresh_app_menus(cx: &mut App) {
             ],
         },
     ]);
+    refresh_dock_menu(cx);
 }
 
 fn main() {
@@ -136,12 +227,27 @@ fn main() {
     // Re-open the window when the Dock icon is clicked after the last window was
     // closed (otherwise the app stays running with no way to show it).
     app.on_reopen(|cx: &mut App| {
-        if cx.windows().is_empty() {
+        if active_folio(cx).is_none() {
             open_main_window(cx);
             cx.activate(true);
         }
     });
     app.run(|cx: &mut App| {
+        cx.set_global(FolioWindows::default());
+        cx.set_global(app::SearchIndex::default());
+        cx.set_global(icon_thumbnail::IconThumbnails::default());
+        cx.set_global(SidebarPins {
+            bookmarks: config::read_path_list("bookmarks.txt"),
+            groups: config::load_groups(),
+        });
+        cx.set_global(FolderHistory {
+            recents: config::read_path_list("recents.txt"),
+            visits: search::VisitLog::load(),
+        });
+        cx.on_window_closed(|cx| {
+            let live = cx.windows();
+            cx.global_mut::<FolioWindows>().handles.retain(|w| live.contains(&(*w).into()));
+        }).detach();
         // Load the saved theme into both the render-side copy and the global.
         let saved_theme = load_theme();
         set_active_theme(saved_theme);
@@ -186,15 +292,39 @@ fn main() {
 
         // Menu bar: app menu with Settings + Quit, plus their shortcuts.
         cx.bind_keys([
+            KeyBinding::new("cmd-n", NewWindow, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         refresh_app_menus(cx);
+        cx.on_action(|_: &NewWindow, cx| cx.defer(|cx| open_folio_window(None, false, cx)));
+        cx.on_action(|action: &DockAction, cx| {
+            let action = action.clone();
+            with_active_folio(cx, move |view, window, cx| view.run_dock_action(action, window, cx));
+        });
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.on_action(|_: &OpenSettings, cx: &mut App| open_settings(cx));
 
         open_main_window(cx);
         cx.activate(true);
+
+        // Finder favorites can change while Folio is running with no windows.
+        let mut previous = (macos::sidebar_favorites(), macos::finder_favorites_needs_permission());
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let current = cx.background_spawn(async {
+                    (macos::sidebar_favorites(), macos::finder_favorites_needs_permission())
+                }).await;
+                if current != previous {
+                    previous = current;
+                    if cx.update(|cx| {
+                        macos::ensure_dynamic_sidebar_icons();
+                        cx.refresh_windows();
+                    }).is_err() { break; }
+                }
+            }
+        }).detach();
 
         cx.spawn(async move |cx| {
             use futures::StreamExt;
@@ -220,21 +350,14 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(u.path()?.to_string()))
 }
 
-/// Show folders macOS asked us to open: each in a new tab of the main window
+/// Show folders macOS asked us to open in the most recently active explorer
 /// (a file opens its folder with it selected). Reopens the window if closed.
 fn open_external_paths(paths: Vec<PathBuf>, cx: &mut App) {
-    let live = || MAIN_VIEW.with(|v| v.borrow().as_ref().and_then(|w| w.upgrade()));
-    if cx.windows().is_empty() || live().is_none() {
-        open_main_window(cx);
-    }
-    if let Some(view) = live() {
-        view.update(cx, |this, cx| {
-            for p in paths {
-                this.open_external(p, cx);
-            }
-        });
-    }
-    cx.activate(true);
+    with_active_folio(cx, move |view, _, cx| {
+        for path in paths {
+            view.open_external(path, cx);
+        }
+    });
 }
 
 static DEFAULT_FOLDER_APP: AtomicBool = AtomicBool::new(false);
@@ -295,41 +418,85 @@ fn set_default_folder_app(on: bool) -> Result<(), String> {
 
 /// Open the main explorer window.
 fn open_main_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
-    let _ = cx.open_window(
+    open_folio_window(None, true, cx);
+}
+
+/// macOS positions windows relative to their display. Wrap near the edge so
+/// repeated New Window actions keep their title bars reachable.
+fn cascade_bounds(mut bounds: Bounds<Pixels>, display: Bounds<Pixels>) -> Bounds<Pixels> {
+    let offset = px(28.);
+    let available = size((display.size.width - offset).max(px(1.)), (display.size.height - offset).max(px(1.)));
+    bounds.size = bounds.size.min(&available);
+    let next = bounds.origin + gpui::point(offset, offset);
+    let limit = display.bottom_right() - gpui::point(bounds.size.width, bounds.size.height);
+    bounds.origin = gpui::point(
+        if next.x > limit.x { display.origin.x } else { next.x.max(display.origin.x) },
+        if next.y > limit.y { display.origin.y } else { next.y.max(display.origin.y) },
+    );
+    bounds
+}
+
+fn open_folio_window(initial_dir: Option<PathBuf>, restore_session: bool, cx: &mut App) {
+    build_folio_window(initial_dir, None, restore_session, cx);
+}
+
+fn build_folio_window(
+    initial_dir: Option<PathBuf>, remote: Option<sftp::SftpServer>, restore_session: bool, cx: &mut App,
+) {
+    let previous = active_folio(cx).and_then(|h| h.update(cx, |_, w, cx| {
+        w.display(cx).map(|display| (cascade_bounds(w.bounds(), display.bounds()), display.id()))
+    }).ok().flatten());
+    let display_id = previous.map(|(_, id)| id);
+    let bounds = previous.map(|(bounds, _)| bounds)
+        .unwrap_or_else(|| Bounds::centered(None, size(px(1100.), px(720.)), cx));
+    let opened = cx.open_window(
         WindowOptions {
+            display_id,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                // No title text; transparent so our own colored bar shows.
-                title: None,
                 appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()
         },
         |window, cx| {
+            let handle = WindowHandle::<Folio>::new(window.window_handle().window_id());
             let view = cx.new(|cx| {
-                let mut finder = Folio::new(load_last_dir(), cx);
+                let mut finder = Folio::new(initial_dir.unwrap_or_else(load_last_dir), handle, cx);
+                finder.panes[0].tabs[0].remote = remote;
                 finder.prewarm_icons(cx);
-                finder.build_index(cx);
-                // Quietly check GitHub for a newer release (shows a banner if so).
-                finder.check_for_update(cx);
-                // Reopen last run's tabs + split (else the last folder), then
-                // fill each pane's metadata in the background.
-                finder.restore_session();
+                finder.refresh_index_if_stale(cx);
+                if restore_session {
+                    finder.check_for_update(cx);
+                    finder.restore_session();
+                }
                 for pane in 0..finder.panes.len() {
                     finder.reload_pane(pane, cx);
                 }
-                // Reconnect any SFTP servers marked "reconnect on launch".
-                for server in sftp_servers().into_iter().filter(|s| s.auto_reopen) {
-                    finder.connect_sftp(server, cx);
+                if restore_session {
+                    for server in sftp_servers().into_iter().filter(|s| s.auto_reopen) {
+                        finder.connect_sftp(server, cx);
+                    }
                 }
+                cx.observe_window_activation(window, move |view, w, cx| {
+                    if w.is_window_active() {
+                        cx.global_mut::<FolioWindows>().mark_active(handle);
+                        view.save_session(cx);
+                    }
+                }).detach();
                 finder
             });
-            // Focus the root so it receives keystrokes (Cmd+P) immediately.
+            let weak_view = view.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = weak_view.update(cx, |view, cx| view.save_session(cx));
+                true
+            });
             window.focus(&view.read(cx).focus);
-            MAIN_VIEW.with(|v| *v.borrow_mut() = Some(view.downgrade()));
             view
         },
     );
+    if let Ok(handle) = opened {
+        cx.global_mut::<FolioWindows>().mark_active(handle);
+        cx.activate(true);
+    }
 }

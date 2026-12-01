@@ -687,6 +687,7 @@ pub(crate) struct FsBatch {
 }
 
 enum WatchMsg {
+    Stop,
     /// Replace the watched set with these folders.
     Set(Vec<PathBuf>),
     Event(notify::Result<notify::Event>),
@@ -705,6 +706,14 @@ enum WatchMsg {
 pub(crate) struct FolderWatcher {
     tx: std::sync::mpsc::Sender<WatchMsg>,
     pub(crate) covered: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Drop for FolderWatcher {
+    fn drop(&mut self) {
+        // The native watcher callback also owns a sender, so disconnecting
+        // our sender alone cannot wake the idle watcher thread.
+        let _ = self.tx.send(WatchMsg::Stop);
+    }
 }
 
 impl FolderWatcher {
@@ -763,6 +772,7 @@ fn watch_loop(
             },
         };
         match msg {
+            WatchMsg::Stop => return,
             WatchMsg::Set(dirs) => retarget_watches(&mut watcher, &mut watched, dirs, &covered),
             WatchMsg::Event(Ok(ev)) => {
                 if matches!(ev.kind, notify::EventKind::Access(_)) {

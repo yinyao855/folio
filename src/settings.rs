@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::i18n;
 use crate::{
-    DEFAULT_FOLDER_APP, default_folder_app_cached, is_default_folder_app, MAIN_VIEW, RECENTS_CAP,
+    DEFAULT_FOLDER_APP, default_folder_app_cached, is_default_folder_app, RECENTS_CAP,
     set_default_folder_app,
 };
 use crate::config::{
@@ -20,7 +20,7 @@ use crate::keymap::{apply_keymap, canon_keystroke, KeyAction, Keymap, keymap, pr
 use crate::macos::{discover_script_actions, ensure_scripts_dir};
 use crate::model::{path_label, RENAME_ERR_COLOR};
 use crate::i18n::Language;
-use crate::prefs::{apply_prefs, palette_alpha, Prefs, PrefsGlobal, prefs};
+use crate::prefs::{apply_prefs, palette_alpha, Prefs, PrefsGlobal, prefs, SpacePreviewMode};
 use crate::sftp::{apply_sftp_servers, keychain_delete_password, sftp_servers, SftpServer};
 use crate::theme::{
     apply_icon_bg, apply_icon_pack, apply_menu_style, apply_theme, icon_bg, icon_pack, IconBg,
@@ -539,20 +539,32 @@ impl Settings {
     }
 
     fn render_language_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = i18n::s();
+        self.preference_choices(s.language, prefs().language, [
+            (Language::System, s.language_system), (Language::En, s.language_en),
+            (Language::ZhCn, s.language_zh_cn),
+        ], |p, choice| p.language = choice, cx)
+    }
+
+    fn render_space_preview_row(&self, cx: &Context<Self>) -> impl IntoElement {
+        let s = i18n::s();
+        self.preference_choices(s.space_preview, prefs().space_preview, [
+            (SpacePreviewMode::Inspector, s.preview_builtin),
+            (SpacePreviewMode::QuickLook, s.system_quick_look),
+        ], |p, choice| p.space_preview = choice, cx)
+    }
+
+    fn preference_choices<T: Copy + Eq + 'static, const N: usize>(
+        &self, title: &'static str, active: T, choices: [(T, &'static str); N],
+        set: fn(&mut Prefs, T), cx: &Context<Self>,
+    ) -> impl IntoElement {
         let t = theme();
-        let strings = i18n::s();
-        let active_language = prefs().language;
-        let choices = [
-            (Language::System, strings.language_system),
-            (Language::En, strings.language_en),
-            (Language::ZhCn, strings.language_zh_cn),
-        ];
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .child(strings.language)
+            .child(title)
             .child(
                 div()
                     .flex()
@@ -560,20 +572,20 @@ impl Settings {
                     .p_1()
                     .rounded_md()
                     .bg(rgb(t.surface))
-                    .children(choices.into_iter().map(|(language, label)| {
+                    .children(choices.into_iter().map(|(choice, label)| {
                         div()
-                            .id(SharedString::from(format!("language-{}", language.key())))
+                            .id(label)
                             .px_2()
                             .py_1()
                             .rounded_sm()
                             .cursor_pointer()
-                            .when(language == active_language, |d| d.bg(rgb(t.selected)))
+                            .when(choice == active, |d| d.bg(rgb(t.selected)))
                             .hover(|d| d.bg(rgb(t.hover)))
                             .child(label)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 let mut next = prefs();
-                                if next.language != language {
-                                    next.language = language;
+                                if active != choice {
+                                    set(&mut next, choice);
                                     apply_prefs(next, cx);
                                 }
                             }))
@@ -723,6 +735,7 @@ impl Settings {
                 Some(i18n::s().explorer_desc),
                 vec![
                     self.render_language_row(cx).into_any_element(),
+                    self.render_space_preview_row(cx).into_any_element(),
                     toggle_row(
                         "tg-settings-tab",
                         i18n::s().settings_in_tab,
@@ -2151,14 +2164,15 @@ fn stepper_row(
 /// preference is on, else the separate Settings window.
 pub(crate) fn open_settings(cx: &mut App) {
     if prefs().settings_in_tab {
-        if let Some(view) = MAIN_VIEW.with(|v| v.borrow().as_ref().and_then(|w| w.upgrade())) {
-            view.update(cx, |this, cx| this.open_settings_tab(cx));
-            cx.activate(true);
-            return;
-        }
+        crate::with_active_folio(cx, |view, _, cx| view.open_settings_tab(cx));
+    } else {
+        cx.defer(|cx| {
+            if crate::active_folio(cx).is_none() {
+                crate::open_main_window(cx);
+            }
+            open_settings_window(cx);
+        });
     }
-    // The native menu action can arrive while the Settings window is on GPUI's update stack.
-    cx.defer(open_settings_window);
 }
 
 /// Open the Settings window (shared by the menu action and the palette).

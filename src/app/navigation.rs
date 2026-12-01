@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 
-use gpui::{ClipboardItem, Context, KeyDownEvent, prelude::*, ScrollStrategy, Window};
+use gpui::{ClipboardItem, Context, KeyDownEvent, prelude::*, Window};
 
 use crate::i18n;
 use crate::RECENTS_CAP;
@@ -17,7 +17,7 @@ use crate::fs_listing::{
 use crate::fs_ops::unique_child;
 use crate::keymap::{char_byte, next_word_boundary, prev_word_boundary};
 use crate::macos::ensure_dynamic_sidebar_icons;
-use crate::model::{Entry, expand_path, SortKey, ViewMode};
+use crate::model::{Entry, expand_path, SortKey, Tab, ViewMode};
 use crate::prefs::{apply_prefs, prefs};
 use crate::sftp::{sftp_batch, sftp_list, sftp_mkdir, sftp_touch, sftp_upload};
 use super::Folio;
@@ -39,6 +39,33 @@ fn include_revealed_hidden(entries: &mut Vec<Entry>, path: Option<&Path>) {
             loaded: true,
             target: None,
         });
+    }
+}
+
+/// Remember Folio's last focus separately from the index the user navigates to
+/// inside Quick Look. An unrelated repaint must leave the panel on that item.
+pub(super) struct QuickLookFocus {
+    dir: PathBuf,
+    anchor: Option<PathBuf>,
+    selection: HashSet<PathBuf>,
+    find: Option<String>,
+    sort: (SortKey, bool),
+    view: ViewMode,
+}
+
+impl QuickLookFocus {
+    fn from_tab(tab: &Tab) -> Self {
+        Self {
+            dir: tab.current_dir.clone(), anchor: tab.anchor.clone(),
+            selection: tab.selection.clone(), find: tab.find_query.clone(),
+            sort: (tab.sort_key, tab.sort_asc), view: tab.view,
+        }
+    }
+
+    fn matches(&self, tab: &Tab) -> bool {
+        self.dir == tab.current_dir && self.anchor == tab.anchor && self.selection == tab.selection
+            && self.find == tab.find_query && self.sort == (tab.sort_key, tab.sort_asc)
+            && self.view == tab.view
     }
 }
 
@@ -555,8 +582,13 @@ impl Folio {
                     .map(|e| e.path(&dir))
             });
             if let Some(p) = sel {
-                self.tab_mut(pane).anchor = Some(p.clone());
-                self.ensure_preview(p, true, cx);
+                self.scroll_to_path(pane, &p, cx);
+                if self.tab(pane).remote.is_some() {
+                    self.focus_entry(pane, p, cx);
+                } else {
+                    self.tab_mut(pane).anchor = Some(p.clone());
+                    self.ensure_preview(p, true, cx);
+                }
             }
         }
         cx.notify();
@@ -594,49 +626,80 @@ impl Folio {
     fn scroll_to_path(&mut self, pane: usize, path: &Path, cx: &mut Context<Self>) -> bool {
         let paths = self.display_paths(pane);
         if let Some(ix) = paths.iter().position(|p| p == path) {
-            let (view, off) = {
-                let tab = self.tab(pane);
-                let off = usize::from(
-                    tab.find_query.is_none()
-                        && prefs().show_parent
-                        && tab.parent_dir().is_some(),
-                );
-                (tab.view, off)
-            };
-            let item = match view {
-                ViewMode::Icons => ix / self.icon_cols(pane),
-                _ => self.tab(pane).entry_row(ix) + off,
-            };
-            self.tab(pane).scroll_handle.scroll_to_item(item, ScrollStrategy::Center);
-            self.mark_scrolled(pane, cx);
+            self.scroll_to_display_index(pane, ix, cx);
             return true;
         }
         false
     }
 
-    /// Quick Look the current selection (spacebar), like Finder. Uses macOS
-    /// `qlmanage -p`, which pops the system preview panel. Local files only —
-    /// remote (SFTP) items aren't on disk for QuickLook to read.
-    pub(super) fn quick_look(&self, pane: usize) {
-        if self.tab(pane).remote.is_some() {
+    fn quick_look_items(&self, pane: usize, cx: &Context<Self>) -> (Vec<PathBuf>, usize) {
+        let tab = self.tab(pane);
+        if tab.remote.is_some() || tab.settings {
+            return (Vec::new(), 0);
+        }
+        tab.preview_items(|| if tab.view == ViewMode::Columns && tab.find_query.is_none() {
+            let mut paths = Vec::new();
+            for dir in std::iter::once(&tab.current_dir).chain(&tab.col_chain) {
+                paths.extend(self.pane_column_entries(pane, dir, cx).iter().map(|entry| entry.path(dir)));
+            }
+            paths
+        } else {
+            self.display_paths(pane)
+        })
+    }
+
+    pub(super) fn quick_look(&mut self, pane: usize, window: &Window, cx: &mut Context<Self>) {
+        use crate::macos::quick_look::{close_if_visible, QuickLook};
+        if close_if_visible() {
             return;
         }
-        let mut paths: Vec<PathBuf> = self.tab(pane).selection.iter().cloned().collect();
-        if paths.is_empty() {
-            if let Some(a) = self.tab(pane).anchor.clone() {
-                paths.push(a);
+        let (items, index) = self.quick_look_items(pane, cx);
+        if items.is_empty() {
+            return;
+        }
+        if self.quick_look_panel.is_none() {
+            use futures::{channel::mpsc, StreamExt};
+            let (arrows, mut receiver) = mpsc::unbounded();
+            let task = cx.spawn(async move |this, cx| {
+                while let Some((dx, dy)) = receiver.next().await {
+                    if this.update(cx, |this, cx| {
+                        if this.active_tab_opt().is_some_and(|t| !t.settings && t.remote.is_none()) {
+                            this.kb_pivot = None;
+                            this.hovered = None;
+                            this.arrow_move(this.active_pane, dx, dy, cx);
+                            cx.notify();
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.quick_look_panel = QuickLook::attach(window, self.quick_look_source.clone(), arrows, task);
+        }
+        if let Some(panel) = &self.quick_look_panel {
+            self.quick_look_focus = Some(QuickLookFocus::from_tab(self.tab(pane)));
+            panel.show(items, index);
+            if !self.inspector_closed {
+                self.inspector_closed = true;
+                self.media_hide();
+                cx.notify();
             }
         }
-        if paths.is_empty() {
+    }
+
+    pub(super) fn quick_look_sync(&mut self, cx: &Context<Self>) {
+        let Some(panel) = &self.quick_look_panel else { return };
+        if !panel.is_visible() { return; }
+        let Some(tab) = self.active_tab_opt().filter(|t| !t.settings && t.remote.is_none()) else {
+            panel.sync(Vec::new(), 0);
             return;
-        }
-        paths.sort();
-        let _ = Command::new("qlmanage")
-            .arg("-p")
-            .args(&paths)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        };
+        if self.quick_look_focus.as_ref().is_some_and(|focus| focus.matches(tab)) { return; }
+        let focus = QuickLookFocus::from_tab(tab);
+        let (items, index) = self.quick_look_items(self.active_pane, cx);
+        if items.is_empty() && tab.loading { return; }
+        panel.sync(items, index);
+        self.quick_look_focus = Some(focus);
     }
 
     pub(super) fn open_path(&mut self, pane: usize, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
@@ -735,17 +798,20 @@ impl Folio {
             tab.pending_select = None;
             tab.col_chain.clear();
             tab.col_active = 0;
+            tab.gallery_start = 0;
         }
         // Recents / last-dir are for local browsing only — a remote path would
         // be treated as a (missing) local folder on next launch.
         if self.tab(pane).remote.is_none() {
             save_last_dir(&dir);
-            self.visits.record(&dir); // palette frecency
+            let history = cx.global_mut::<crate::FolderHistory>();
+            history.visits.record(&dir); // palette frecency
             if !crate::macos::is_finder_recents(&dir) {
-                self.recents.retain(|p| p != &dir);
-                self.recents.insert(0, dir);
-                self.recents.truncate(RECENTS_CAP);
-                write_path_list("recents.txt", &self.recents);
+                history.recents.retain(|p| p != &dir);
+                history.recents.insert(0, dir);
+                history.recents.truncate(RECENTS_CAP);
+                write_path_list("recents.txt", &history.recents);
+                crate::refresh_dock_menu(cx);
             }
         }
 

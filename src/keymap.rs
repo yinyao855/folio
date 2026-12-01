@@ -387,9 +387,13 @@ impl Keymap {
             .filter(|o| *o != a && o.is_palette() == a.is_palette() && self.get(*o) == Some(ks))
             .collect();
         // Keys the browser handles itself (they lose to a binding).
+        let preview_action = |shift| match crate::prefs::prefs().space_preview.for_shortcut(shift) {
+            crate::prefs::SpacePreviewMode::Inspector => i18n::s().fixed_preview,
+            crate::prefs::SpacePreviewMode::QuickLook => i18n::s().fixed_quick_look,
+        };
         let fixed_keys = [
-            ("space", i18n::s().fixed_preview),
-            ("shift-space", i18n::s().fixed_quick_look),
+            ("space", preview_action(false)),
+            ("shift-space", preview_action(true)),
             ("enter", i18n::s().fixed_rename_open),
             ("backspace", i18n::s().fixed_parent),
             ("delete", i18n::s().fixed_trash),

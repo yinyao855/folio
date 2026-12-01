@@ -29,63 +29,38 @@ use crate::search::{
 use crate::settings::open_settings_window;
 use crate::theme::{Theme, theme};
 use crate::ui_widgets::{palette_hint, static_scrollbar_thumb};
-use super::Folio;
+use super::{Folio, SearchIndex};
 
 
 impl Folio {
 
-    /// (Re)build the ~/ fuzzy index on a background thread, then swap it in.
-    /// The previous index keeps serving searches until the new one lands.
-    pub(crate) fn build_index(&mut self, cx: &mut Context<Self>) {
-        if self.index_building || !crate::macos::has_full_disk_access() {
+    /// Build once for all windows. A stale index keeps serving queries until the
+    /// replacement is ready, even if the window that started the walk closes.
+    pub(crate) fn refresh_index_if_stale(&mut self, cx: &mut Context<Self>) {
+        let index = cx.global::<SearchIndex>();
+        if index.building || !crate::macos::has_full_disk_access() {
             return;
         }
-        self.index_started = true;
-        self.index_building = true;
-        self.index_dirty = false;
-        cx.spawn(async move |this, cx| {
-            let started = Instant::now();
-            let index = cx
-                .background_spawn(async move { FileIndex::build(home_dir()) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.index = Some(Arc::new(index));
-                this.index_building = false;
-                this.index_built = Some(Instant::now());
-                this.index_build_time = started.elapsed();
-                // Re-run a live query against the fresh index — unless the
-                // user is already arrowing through the current results.
-                if this.palette_open
-                    && !this.query.trim().is_empty()
-                    && this.selected == 0
-                    && this.palette_actions.is_none()
-                {
-                    this.refresh_palette(cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Rebuild the index in the background if it has gone stale: older than
-    /// `INDEX_MAX_AGE`, or `INDEX_DIRTY_AGE` after an in-app file operation —
-    /// both stretched for slow walks (big cloud drives) so the rebuild never
-    /// runs more than a small fraction of the time. Called when the palette
-    /// opens, so nothing re-walks the disk while nobody is searching.
-    fn refresh_index_if_stale(&mut self, cx: &mut Context<Self>) {
-        let Some(built) = self.index_built else {
-            return; // the first build is still running
-        };
         let max_age = if self.index_dirty {
-            INDEX_DIRTY_AGE.max(self.index_build_time * 2)
+            INDEX_DIRTY_AGE.max(index.build_time * 2)
         } else {
-            INDEX_MAX_AGE.max(self.index_build_time * 10)
+            INDEX_MAX_AGE.max(index.build_time * 10)
         };
-        if built.elapsed() >= max_age {
-            self.build_index(cx);
+        if index.built.is_some_and(|built| built.elapsed() < max_age) {
+            return;
         }
+        cx.global_mut::<SearchIndex>().building = true;
+        self.index_dirty = false;
+        cx.spawn(async move |_, cx| {
+            let started = Instant::now();
+            let files = cx.background_spawn(async { FileIndex::build(home_dir()) }).await;
+            let _ = cx.update(|cx| cx.set_global(SearchIndex {
+                files: Some(Arc::new(files)),
+                built: Some(Instant::now()),
+                build_time: started.elapsed(),
+                building: false,
+            }));
+        }).detach();
     }
 
     // ----- command palette (Cmd+P) -----
@@ -233,7 +208,7 @@ impl Folio {
             self.palette_items = Vec::new();
             self.selected = 0;
             cx.notify();
-            let index = self.index.clone();
+            let index = cx.global::<SearchIndex>().files.clone();
             let home = home_dir();
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -269,8 +244,8 @@ impl Folio {
         self.palette_items = command_matches(&q);
         self.selected = 0;
         cx.notify();
-        let index = self.index.clone();
-        let frecency = self.visits.frecency(&home_dir());
+        let index = cx.global::<SearchIndex>().files.clone();
+        let frecency = cx.global::<crate::FolderHistory>().visits.frecency(&home_dir());
         cx.spawn(async move |this, cx| {
             // Debounce: bail if a newer keystroke superseded us.
             cx.background_executor()
@@ -799,7 +774,7 @@ impl Folio {
                     self.select_tab(pane, next, cx);
                 }
             }
-            KeyAction::QuickLook => self.quick_look(pane),
+            KeyAction::QuickLook => self.quick_look(pane, window, cx),
             KeyAction::PreviewScrollUp => self.scroll_preview(false, cx),
             KeyAction::PreviewScrollDown => self.scroll_preview(true, cx),
             KeyAction::PreviewZoomIn => self.zoom_pdf(1, cx),
@@ -1084,12 +1059,11 @@ impl Folio {
                         return;
                     }
                 }
-                // Space toggles the Inspector. ⇧Space opens system Quick Look.
                 if key == "space" {
-                    if ks.modifiers.shift {
-                        self.quick_look(pane);
-                    } else {
-                        self.toggle_inspector(cx);
+                    use crate::prefs::SpacePreviewMode;
+                    match prefs().space_preview.for_shortcut(shift) {
+                        SpacePreviewMode::Inspector => self.toggle_inspector(cx),
+                        SpacePreviewMode::QuickLook => self.quick_look(pane, window, cx),
                     }
                     return;
                 }
@@ -1575,7 +1549,7 @@ impl Folio {
                     // Index status, right-aligned: file results may be
                     // Spotlight-backed (still indexing) or incomplete.
                     .children(
-                        match self.index.as_deref() {
+                        match cx.global::<SearchIndex>().files.as_deref() {
                             None => Some(i18n::s().indexing),
                             Some(idx) if idx.partial => Some(i18n::s().partial_index),
                             _ => None,
@@ -1651,7 +1625,7 @@ impl Folio {
     // ----- in-directory find (the "/" filter) -----
 
     /// Open the find bar for a pane, filtering only its current directory.
-    fn open_find(&mut self, pane: usize, cx: &mut Context<Self>) {
+    pub(super) fn open_find(&mut self, pane: usize, cx: &mut Context<Self>) {
         self.active_pane = pane;
         let tab = self.tab_mut(pane);
         tab.find_query = Some(String::new());

@@ -26,8 +26,6 @@ thread_local! {
     /// Cache of generated file previews. `None` = generation failed/unavailable.
     pub(crate) static PREVIEW_CACHE: RefCell<HashMap<PathBuf, Option<Arc<RenderImage>>>> =
         RefCell::new(HashMap::new());
-    /// Local previews currently being generated (so they aren't started twice).
-    pub(crate) static PREVIEW_PENDING: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// Cache of gathered file information.
     pub(crate) static INFO_CACHE: RefCell<HashMap<PathBuf, FileInfo>> = RefCell::new(HashMap::new());
 }

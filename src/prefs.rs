@@ -10,10 +10,47 @@ use crate::model::{SortKey, ViewMode};
 
 // ----- feature preferences (the General tab toggles) -------------------------
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpacePreviewMode {
+    #[default]
+    Inspector,
+    QuickLook,
+}
+
+impl SpacePreviewMode {
+    pub(crate) fn inspector_starts_closed(self) -> bool {
+        self == Self::QuickLook
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Inspector => "inspector",
+            Self::QuickLook => "quicklook",
+        }
+    }
+
+    pub(crate) fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "inspector" => Some(Self::Inspector),
+            "quicklook" => Some(Self::QuickLook),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn for_shortcut(self, shift: bool) -> Self {
+        match (self, shift) {
+            (Self::Inspector, true) => Self::QuickLook,
+            (Self::QuickLook, true) => Self::Inspector,
+            _ => self,
+        }
+    }
+}
+
 /// User-toggleable features.
 #[derive(Clone, Copy)]
 pub(crate) struct Prefs {
     pub(crate) language: Language,
+    pub(crate) space_preview: SpacePreviewMode,
     /// Show a file preview in the inspector when a file is selected.
     pub(crate) preview: bool,
     /// Show ‹ › page arrows on multi-page PDF previews in the inspector.
@@ -83,6 +120,7 @@ impl Prefs {
 
     const DEFAULT: Self = Self {
         language: Language::System,
+        space_preview: SpacePreviewMode::Inspector,
         preview: false,
         preview_pages: true,
         info: false,

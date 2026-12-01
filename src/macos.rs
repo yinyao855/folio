@@ -77,18 +77,7 @@ pub(crate) fn eject_mount(path: &Path) -> Result<(), String> {
     run("eject").or_else(|e| if path.exists() { run("unmount").map_err(|_| e) } else { Ok(()) })
 }
 
-/// Preview files with Quick Look (the same viewer as pressing Space).
-pub(crate) fn quick_look_paths(paths: &[PathBuf]) {
-    if paths.is_empty() {
-        return;
-    }
-    let _ = Command::new("qlmanage")
-        .arg("-p")
-        .args(paths)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
+pub(crate) mod quick_look;
 
 /// Put files on the general pasteboard as file URLs — Finder, Terminal, and
 /// every other app understand a paste after this (same writer the drag-out
@@ -1575,15 +1564,6 @@ pub(crate) fn ns_view_ptr(window: &Window) -> Option<*mut std::ffi::c_void> {
         RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr()),
         _ => None,
     }
-}
-
-thread_local! {
-    /// Each pane's width as of the last paint (0 = not yet measured).
-    pub(crate) static PANE_W: RefCell<[f32; 2]> = const { RefCell::new([0.0; 2]) };
-}
-
-pub(crate) fn pane_width(pane: usize) -> f32 {
-    PANE_W.with(|w| w.borrow()[pane.min(1)])
 }
 
 thread_local! {

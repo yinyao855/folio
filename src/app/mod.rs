@@ -7,7 +7,9 @@ mod preview_ui;
 mod sidebar;
 pub(crate) mod views;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,8 +31,8 @@ use crate::{
 };
 use crate::config::{
     config_file, config_string, current_app_bundle, DMG_URL, download_and_verify_update,
-    fetch_latest_tag, home_dir, launch_swap_and_relaunch, load_groups, parse_version,
-    read_path_list, read_string_list, UpdateCheck, UpdateCheckGlobal, UpdateStatus,
+    fetch_latest_tag, home_dir, launch_swap_and_relaunch, parse_version,
+    read_string_list, UpdateCheck, UpdateCheckGlobal, UpdateStatus,
     write_config_string,
 };
 use crate::fs_listing::{dir_sig, FolderWatcher, forget_column_listing, FsBatch, resort_column_cache};
@@ -50,7 +52,7 @@ use crate::prefs::{
     view_mode_from_key, view_mode_key,
 };
 use crate::preview::{MediaPlayback, PREVIEW_W_DEFAULT, PreviewContent};
-use crate::search::{FileIndex, VisitLog};
+use crate::search::FileIndex;
 use crate::settings::Settings;
 use crate::sftp::{ServerForm, set_active_sftp_servers, SftpServersGlobal};
 use crate::theme::{
@@ -59,9 +61,27 @@ use crate::theme::{
 };
 use crate::ui_widgets::fps_overlay;
 
+/// One home-directory index and at most one background walk across all windows.
+#[derive(Default)]
+pub(crate) struct SearchIndex {
+    files: Option<Arc<FileIndex>>,
+    building: bool,
+    built: Option<Instant>,
+    build_time: Duration,
+}
+impl gpui::Global for SearchIndex {}
+
 /// The root view: a workspace of one or two side-by-side panes.
 pub(crate) struct Folio {
     pub(crate) panes: Vec<Pane>,
+    window: gpui::WindowHandle<Folio>,
+    native_title: String,
+    quick_look_panel: Option<crate::macos::quick_look::QuickLook>,
+    quick_look_source: crate::macos::quick_look::SourceFrame,
+    quick_look_focus: Option<navigation::QuickLookFocus>,
+    pane_widths: [Rc<Cell<f32>>; 2],
+    gallery_bounds: [Rc<Cell<(f32, f32)>>; 2],
+    column_scrolls: RefCell<HashMap<(usize, usize), ScrollHandle>>,
     active_pane: usize,
     last_closed_dir: Option<PathBuf>,
     hover_epoch: u64,
@@ -80,7 +100,6 @@ pub(crate) struct Folio {
     collapse_anim: Option<(f32, bool)>,
     /// True while the scrollbar-fade repaint ticker task is alive.
     fade_ticker: bool,
-    recents: Vec<PathBuf>,
     bookmarks: Vec<PathBuf>,
     /// User-defined sidebar groups (when the feature is enabled).
     groups: Vec<Group>,
@@ -118,19 +137,8 @@ pub(crate) struct Folio {
     palette_actions: Option<usize>,
     search_gen: u64,
     palette_scroll: ScrollHandle,
-    /// In-memory fuzzy index of ~/ (None until the background build finishes).
-    index: Option<Arc<FileIndex>>,
-    /// A (re)build is in flight; when the current index finished building;
-    /// and whether an in-app file operation has since made it stale.
-    index_building: bool,
-    index_started: bool,
     fda_prompt: bool,
-    index_built: Option<Instant>,
     index_dirty: bool,
-    /// How long the last build took (scales the refresh interval).
-    index_build_time: Duration,
-    /// Folder visits behind the palette's frecency ranking.
-    visits: VisitLog,
     context_menu: Option<ContextMenu>,
     /// In-progress inline rename, if any.
     rename: Option<Rename>,
@@ -162,6 +170,7 @@ pub(crate) struct Folio {
     /// dismissed.
     update: Option<UpdateStatus>,
     inspector_closed: bool,
+    gallery_pending: HashSet<PathBuf>,
     media: Option<MediaPlayback>,
     media_updates: Option<Task<()>>,
     media_scrub: Option<Bounds<gpui::Pixels>>,
@@ -217,8 +226,6 @@ pub(crate) struct Folio {
     undo_stack: Vec<UndoEntry>,
     /// Inverses of undone operations, for redo (cleared by a fresh action).
     redo_stack: Vec<UndoEntry>,
-    /// The tabs/split layout as last written to session.txt (skip rewrites).
-    saved_session: String,
     /// The open Get Info card, if any.
     info_panel: Option<InfoPanel>,
     /// The open "Rename N Items" dialog, if any.
@@ -245,17 +252,38 @@ pub(crate) struct Folio {
 }
 
 impl Folio {
-    pub(crate) fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(dir: PathBuf, window: gpui::WindowHandle<Folio>, cx: &mut Context<Self>) -> Self {
         let has_full_disk_access = crate::macos::has_full_disk_access();
         ensure_base_icons(); // real folder/file icons ready before first render
         ensure_sidebar_icons(); // Applications/Documents/… + Mac/home icons
         ensure_dynamic_sidebar_icons(); // cloud providers + mounted volumes
+        cx.on_app_quit(|this, cx| {
+            this.save_session(cx);
+            std::future::ready(())
+        }).detach();
         // Sync + repaint whenever the theme changes (e.g. from Settings).
         cx.observe_global::<ThemeGlobal>(|_, cx| {
             set_active_theme(cx.global::<ThemeGlobal>().0);
             cx.notify();
         })
         .detach();
+        cx.observe_global::<SearchIndex>(|this, cx| {
+            if !cx.global::<SearchIndex>().building {
+                if this.palette_open && !this.query.trim().is_empty()
+                    && this.selected == 0 && this.palette_actions.is_none()
+                {
+                    this.refresh_palette(cx);
+                }
+                cx.notify();
+            }
+        }).detach();
+        cx.observe_global::<crate::FolderHistory>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<crate::SidebarPins>(|this, cx| {
+            let pins = cx.global::<crate::SidebarPins>();
+            this.bookmarks.clone_from(&pins.bookmarks);
+            this.groups.clone_from(&pins.groups);
+            cx.notify();
+        }).detach();
         // Sync + repaint whenever feature prefs change.
         cx.observe_global::<PrefsGlobal>(|this, cx| {
             let p = cx.global::<PrefsGlobal>().0;
@@ -315,7 +343,8 @@ impl Folio {
                     cx.notify();
                 }
                 UpdateCheck::Install(tag)
-                    if !matches!(this.update, Some(UpdateStatus::Downloading(_))) =>
+                    if cx.global::<crate::FolioWindows>().handles.last() == Some(&this.window)
+                        && !matches!(this.update, Some(UpdateStatus::Downloading(_))) =>
                 {
                     this.update = Some(UpdateStatus::Available(tag));
                     this.start_self_update(cx);
@@ -348,12 +377,14 @@ impl Folio {
         cx.spawn(async move |this, cx| {
             let mut previous_access = has_full_disk_access;
             let mut last_volumes = Vec::new();
-            let mut favorites = (Vec::new(), false);
             let mut cloud = (Vec::new(), false);
             loop {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
-                let Ok(needs_index) = this.update(cx, |this, _| !this.index_started) else { break };
-                let (access, volumes, volumes_changed, pins, providers) = cx.background_spawn(async move {
+                let Ok(needs_index) = this.update(cx, |_, cx| {
+                    let index = cx.global::<SearchIndex>();
+                    index.files.is_none() && !index.building
+                }) else { break };
+                let (access, volumes, volumes_changed, providers) = cx.background_spawn(async move {
                     let access = crate::macos::refresh_full_disk_access();
                     let mut volumes = Vec::new();
                     if access {
@@ -370,24 +401,20 @@ impl Folio {
                     if access_changed || volumes_changed {
                         rescan_sidebar_now();
                     }
-                    let pins = (crate::macos::sidebar_favorites(), crate::macos::finder_favorites_needs_permission());
                     let providers = (crate::macos::sidebar_locations().0, crate::macos::cloud_storage_needs_permission());
-                    (access, volumes, volumes_changed, pins, providers)
+                    (access, volumes, volumes_changed, providers)
                 }).await;
                 let granted = access && (!previous_access || needs_index);
-                let changed = access != previous_access || volumes_changed || pins != favorites || providers != cloud;
+                let changed = access != previous_access || volumes_changed || providers != cloud;
                 previous_access = access;
                 last_volumes = volumes;
-                favorites = pins;
                 cloud = providers;
                 if (granted || changed)
                     && this.update(cx, |this, cx| {
                         if granted {
                             ensure_sidebar_icons();
                             this.fda_prompt = false;
-                            if !this.index_started {
-                                this.build_index(cx);
-                            }
+                            this.refresh_index_if_stale(cx);
                         }
                         ensure_dynamic_sidebar_icons();
                         cx.notify();
@@ -482,7 +509,7 @@ impl Folio {
                     // Same tick: live-refresh the waterfall tree's folders, and
                     // persist the tab/split layout if it changed.
                     this.refresh_waterfall(cx);
-                    this.save_session();
+                    this.save_session(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -564,9 +591,16 @@ impl Folio {
             split_epoch: 0,
             collapse_anim: None,
             fade_ticker: false,
-            recents: read_path_list("recents.txt"),
-            bookmarks: read_path_list("bookmarks.txt"),
-            groups: load_groups(),
+            window,
+            native_title: String::new(),
+            quick_look_panel: None,
+            quick_look_source: Default::default(),
+            quick_look_focus: None,
+            pane_widths: Default::default(),
+            gallery_bounds: Default::default(),
+            column_scrolls: Default::default(),
+            bookmarks: cx.global::<crate::SidebarPins>().bookmarks.clone(),
+            groups: cx.global::<crate::SidebarPins>().groups.clone(),
             sidebar_menu: None,
             group_dialog: None,
             new_file_dialog: None,
@@ -588,14 +622,8 @@ impl Folio {
             palette_actions: None,
             search_gen: 0,
             palette_scroll: ScrollHandle::new(),
-            index: None,
-            index_building: false,
-            index_started: false,
             fda_prompt: !has_full_disk_access,
-            index_built: None,
             index_dirty: false,
-            index_build_time: Duration::ZERO,
-            visits: VisitLog::load(),
             context_menu: None,
             rename: None,
             sort_menu: None,
@@ -611,7 +639,8 @@ impl Folio {
             ssh_ask: false,
             server_history: read_string_list("servers.txt"),
             update: None,
-            inspector_closed: false,
+            inspector_closed: prefs().space_preview.inspector_starts_closed(),
+            gallery_pending: HashSet::new(),
             media: None,
             media_updates: None,
             media_scrub: None,
@@ -641,7 +670,6 @@ impl Folio {
             next_job_id: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            saved_session: String::new(),
             info_panel: None,
             batch_rename: None,
             clipboard: None,
@@ -653,6 +681,36 @@ impl Folio {
             settings_view: None,
             ime_marked: None,
         }
+    }
+
+    pub(crate) fn run_dock_action(&mut self, action: crate::DockAction, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::DockAction;
+        self.palette_open = false;
+        self.context_menu = None;
+        self.sidebar_menu = None;
+        let pane = self.active_pane;
+        match action {
+            DockAction::Find | DockAction::GoToFolder => {
+                if self.tab_opt(pane).is_none_or(|tab| tab.settings) {
+                    self.new_tab_in(pane, cx);
+                }
+                if action == DockAction::Find {
+                    self.tab_mut(pane).editing_path = None;
+                    self.open_find(pane, cx);
+                } else {
+                    self.begin_path_edit(pane, window, cx);
+                }
+            }
+            DockAction::Connect => self.open_server_dialog(cx),
+            DockAction::Folder(dir) => {
+                if self.tab_opt(pane).is_some_and(|tab| tab.settings || tab.remote.is_some()) {
+                    self.open_folder_tab_at(pane, usize::MAX, dir, cx);
+                } else {
+                    self.navigate_to(dir, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     // ----- pane / tab accessors -----
@@ -742,16 +800,25 @@ impl Folio {
     }
 
     /// Write session.txt if the layout changed since the last write.
-    fn save_session(&mut self) {
+    pub(crate) fn save_session(&self, cx: &mut Context<Self>) {
+        if cx.global::<crate::FolioWindows>().handles.last() != Some(&self.window) {
+            return;
+        }
+        // A window containing only remote or Settings tabs has no local
+        // layout to restore. Keep the last restorable snapshot.
+        if self.has_tabs() && !self.panes.iter().flat_map(|pane| &pane.tabs).any(|tab| tab.remote.is_none() && !tab.settings) {
+            return;
+        }
         let s = self.session_string();
-        if s != self.saved_session {
+        if s != cx.global::<crate::FolioWindows>().saved_session {
             if let Some(path) = config_file("session.txt") {
                 if let Some(parent) = path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let _ = fs::write(&path, &s);
+                if fs::write(&path, &s).is_ok() {
+                    cx.global_mut::<crate::FolioWindows>().saved_session = s;
+                }
             }
-            self.saved_session = s;
         }
     }
 
@@ -818,7 +885,6 @@ impl Folio {
         self.active_pane = active_pane.min(kept.len() - 1);
         self.split_ratio = ratio.clamp(0.2, 0.8);
         self.panes = kept;
-        self.saved_session = self.session_string();
         true
     }
 
@@ -1320,7 +1386,7 @@ impl Folio {
                     if ev.click_count >= 2 {
                         this.divider_drag = None;
                         this.split_ratio = 0.5;
-                        this.save_session();
+                        this.save_session(cx);
                         cx.notify();
                         return;
                     }
@@ -1423,6 +1489,11 @@ impl EntityInputHandler for Folio {
 impl Render for Folio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        let title = self.active_tab_opt().map(Tab::display_label).unwrap_or_else(|| i18n::s().folio.into());
+        if title != self.native_title {
+            window.set_window_title(&title);
+            self.native_title = title;
+        }
         // Kick off any pending waterfall folder reads before rendering the tree.
         self.ensure_waterfall_loaded(cx);
         // Leaving a Settings tab (focus was inside it): hand the keyboard back
@@ -1439,6 +1510,9 @@ impl Render for Folio {
                 self.media_hide();
             }
         }
+        self.quick_look_sync(cx);
+        // A virtualized anchor may disappear entirely from this frame's prepaint.
+        self.quick_look_source.take();
         // Keep the folder watcher on whatever is now on screen.
         self.sync_watches();
         // Main row: sidebar | content (canvas) | optional inspector.

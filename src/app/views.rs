@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,27 +12,23 @@ use crate::i18n;
 use crate::fs_listing::folder_size_lookup;
 use crate::keymap::char_byte;
 use crate::macos::{
-    cloud_badged_icon, icon_element, icon_element_sized, ns_view_ptr, PANE_W, pane_width,
+    cloud_badged_icon, icon_element, icon_element_sized, ns_view_ptr,
     show_share_picker,
 };
 use crate::model::{
-    Column, ICON_W, path_label, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER, SidebarTarget,
+    Column, GALLERY_STRIP_LEN, ICON_W, path_label, ROW_H, RowRef, SCROLLBAR_FADE, SCROLLBAR_LINGER, SidebarTarget,
     FolderDrag, SortKey, TAB_DRAG_LIVE, TAB_H, TabDrag, TabDragPreview, ViewMode,
 };
 use crate::prefs::prefs;
 use crate::preview::lookup_preview;
 use crate::theme::{Theme, theme};
 use crate::ui_widgets::{
-    breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, dialog_actions, dialog_button,
+    breadcrumb_seg, breadcrumb_sep, column_row, dialog_actions, dialog_button,
     entry_opacity, file_row, group_header_row, header_cell, icon_cell, modal_backdrop, modal_card,
     nav_arrow, restrict_scroll_axis,
     static_scrollbar_thumb, tip,
 };
 use super::Folio;
-
-thread_local! {
-    static GALLERY_PREVIEW_BOX: [Cell<(f32, f32)>; 2] = const { [const { Cell::new((0.0, 0.0)) }; 2] };
-}
 
 pub(crate) fn fit_gallery_preview_size(
     img_w: f32, img_h: f32, avail_w: f32, avail_h: f32, max_side: f32,
@@ -60,6 +55,20 @@ fn folder_tab_target<E: InteractiveElement>(el: E, pane: usize, index: usize, cx
 }
 
 impl Folio {
+    fn quick_look_icon(&self, pane: usize, path: &Path, icon: AnyElement) -> AnyElement {
+        if pane != self.active_pane || self.tab(pane).anchor.as_deref() != Some(path) {
+            return icon;
+        }
+        let source = self.quick_look_source.clone();
+        let path = path.to_owned();
+        div().relative().flex_none().flex().child(icon)
+            .child(gpui::canvas(move |bounds, window, _| {
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                source.replace((!visible.is_empty()).then(|| (path, visible)));
+            }, |_, _, _, _| {}).absolute().inset_0())
+            .into_any_element()
+    }
+
 
     pub(super) fn render_fda_prompt(&self, cx: &Context<Self>) -> impl IntoElement {
         let s = i18n::s();
@@ -368,7 +377,7 @@ impl Folio {
         // A narrow pane (split view) can't fit every button beside a useful
         // breadcrumb: the four view buttons fold into one that opens a view
         // menu, and in a very narrow pane the extras step aside too.
-        let w = pane_width(pane);
+        let w = self.pane_widths[pane].get();
         let compact = w > 0.0 && w < 640.0;
         let tiny = w > 0.0 && w < 470.0;
         let (cur_glyph, cur_name) = match view {
@@ -580,14 +589,9 @@ impl Folio {
         let mut chips: Vec<AnyElement> = Vec::new();
         for (i, tab) in p.tabs.iter().enumerate() {
             let active = i == p.active && pane == self.active_pane;
-            // A remote tab at its root shows the server name, not "Macintosh HD".
-            let label = match &tab.remote {
-                _ if tab.settings => i18n::s().settings_with_icon.to_string(),
-                Some(s) if tab.current_dir == Path::new("/") => s.name.clone(),
-                _ => path_label(&tab.current_dir),
-            };
+            let label = if tab.settings { i18n::s().settings_with_icon.to_owned() } else { tab.display_label() };
             let drag_label = label.clone();
-            let drag = TabDrag { pane, tab: i };
+            let drag = TabDrag { window: self.window.window_id(), pane, tab: i };
             chips.push(
                 div()
                     .id(("tab", pane * 4096 + i))
@@ -736,6 +740,7 @@ impl Folio {
         // Highlight the active pane's border (only meaningful when split).
         let split = self.panes.len() > 1;
         let active = pane == self.active_pane;
+        let pane_width = self.pane_widths[pane].clone();
         let body: AnyElement = match view {
             ViewMode::List => self.render_list_body(pane, cx),
             ViewMode::Icons => self.render_icons_body(pane, cx),
@@ -753,7 +758,7 @@ impl Folio {
             .child(
                 gpui::canvas(
                     move |bounds, _, _| {
-                        PANE_W.with(|w| w.borrow_mut()[pane.min(1)] = f64::from(bounds.size.width) as f32)
+                        pane_width.set(bounds.size.width.into())
                     },
                     |_, _, _, _| {},
                 )
@@ -1064,6 +1069,7 @@ impl Folio {
                                 Some(target.clone())
                             };
                             let icon = cloud_badged_icon(icon_element(&target, is_dir), cloud, 11.0);
+                            let icon = this.quick_look_icon(pane, &target, icon);
 
                             items.push(
                                 file_row(
@@ -1205,7 +1211,11 @@ impl Folio {
                                 let ctx_active = this.is_ctx_target(&target);
                                 let is_cut = this.is_cut_path(&target);
                                 let hovered = this.hovered.as_ref().is_some_and(|(p, path)| *p == pane && *path == target);
-                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, is_cut,
+                                let local = tab.remote.is_none();
+                                let cloud = if local { this.cloud_state(&target, is_dir) } else { crate::model::CloudSync::Local };
+                                let icon = crate::icon_thumbnail::file_icon(&target, entry, local, cloud, 52., cx);
+                                let icon = this.quick_look_icon(pane, &target, icon);
+                                cells.push(icon_cell(pane, name, target, icon, is_dir, selected, ctx_active, is_cut,
                                     cell_w, hovered, this.hover_epoch, cx));
                             }
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
@@ -1246,9 +1256,10 @@ impl Folio {
                     || tab.selection.contains(&target);
                 let ctx_active = self.is_ctx_target(&target);
                 let is_cut = self.is_cut_path(&target);
-                rows.push(column_row(pane, i, &e.name, target, e.is_dir, selected, ctx_active, is_cut, cx));
+                let icon = self.quick_look_icon(pane, &target, icon_element(&target, e.is_dir));
+                rows.push(column_row(pane, i, &e.name, target, icon, e.is_dir, selected, ctx_active, is_cut, cx));
             }
-            let vscroll = col_scroll(pane, i);
+            let vscroll = self.column_scrolls.borrow_mut().entry((pane, i)).or_default().clone();
             let thumb = static_scrollbar_thumb(&vscroll);
             cols.push(
                 div()
@@ -1314,11 +1325,12 @@ impl Folio {
         let pane_dir = tab.current_dir.clone();
         let sel = tab.anchor.clone();
 
+        let gallery_bounds = self.gallery_bounds[pane].clone();
         // Top preview area (white page so documents stay readable).
         let preview: AnyElement = match &sel {
             Some(p) => match lookup_preview(p) {
                 Some(Some(handle)) => {
-                    let (avail_w, avail_h) = GALLERY_PREVIEW_BOX.with(|b| b[pane].get());
+                    let (avail_w, avail_h) = gallery_bounds.get();
                     let size = handle.size(0);
                     let (iw, ih) = (size.width.0 as f32, size.height.0 as f32);
                     let (w, h) = fit_gallery_preview_size(iw, ih, avail_w - 16.0, avail_h - 16.0, 560.0);
@@ -1346,15 +1358,23 @@ impl Folio {
                 .into_any_element(),
         };
 
-        // Filmstrip (capped for very large directories).
+        // Keep the filmstrip bounded while allowing keyboard navigation through every item.
         let mut strip: Vec<AnyElement> = Vec::new();
-        for entry in tab.entries.iter().take(400) {
+        let filtered = tab.find_query.as_ref().map(|_| tab.find_results.as_slice());
+        let count = filtered.map_or(tab.entries.len(), |indices| indices.len());
+        let start = tab.gallery_start.min(count.saturating_sub(1) / GALLERY_STRIP_LEN * GALLERY_STRIP_LEN);
+        for i in start..count.min(start + GALLERY_STRIP_LEN) {
+            let entry = &tab.entries[filtered.map_or(i, |indices| indices[i])];
             let name = entry.name.clone();
             let is_dir = entry.is_dir;
             let target = entry.path(&pane_dir);
-            let cloud = self.cloud_state(&target, is_dir);
+            let local = tab.remote.is_none();
+            let cloud = if local { self.cloud_state(&target, is_dir) } else { crate::model::CloudSync::Local };
+            let icon = crate::icon_thumbnail::file_icon(&target, entry, local, cloud, 44., cx);
+            let icon = self.quick_look_icon(pane, &target, icon);
             let selected = tab.selection.contains(&target);
             let nav_t = target.clone();
+            let ctx_target = target.clone();
             strip.push(
                 div()
                     .id(SharedString::from(format!("film:{}", target.to_string_lossy())))
@@ -1373,8 +1393,12 @@ impl Folio {
                     .cursor_pointer()
                     .when(selected, |s| s.bg(rgb(t.selected)))
                     .hover(|s| s.bg(rgb(t.hover)))
-                    .child(cloud_badged_icon(icon_element_sized(&target, is_dir, 44.0), cloud, 16.0))
+                    .child(icon)
                     .child(div().w_full().truncate().text_center().text_xs().text_color(rgb(t.text_muted)).child(name))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.open_context_menu(pane, ev.position.x.into(), ev.position.y.into(), Some((ctx_target.clone(), is_dir)), cx);
+                        cx.stop_propagation();
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
                         this.drag_candidate = Some((pane, target.clone(), (f32::from(ev.position.x), f32::from(ev.position.y))));
                     }))
@@ -1407,7 +1431,7 @@ impl Folio {
                             (f32::from(bounds.size.width) - 32.0).max(0.0),
                             (f32::from(bounds.size.height) - 32.0).max(0.0),
                         );
-                        if GALLERY_PREVIEW_BOX.with(|b| b[pane].replace(available)) != available {
+                        if gallery_bounds.replace(available) != available {
                             window.request_animation_frame();
                         }
                     }, |_, _, _, _| {}).absolute().inset_0())
@@ -1416,6 +1440,7 @@ impl Folio {
             .child(
                 div()
                     .id(("filmstrip", pane))
+                    .track_scroll(&tab.gallery_scroll)
                     .flex_none()
                     .h(px(108.0))
                     .overflow_x_scroll()

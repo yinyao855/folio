@@ -37,6 +37,7 @@ pub(crate) const TITLEBAR_H: f32 = 34.0;
 pub(crate) const TAB_H: f32 = 30.0;
 /// Fixed list-row height (so marquee selection can map y-coordinates to rows).
 pub(crate) const ROW_H: f32 = 24.0;
+pub(crate) const GALLERY_STRIP_LEN: usize = 400;
 /// Overlay scrollbar: stays solid this long after the last scroll…
 pub(crate) const SCROLLBAR_LINGER: f32 = 1.0;
 /// …then fades out over this long (seconds).
@@ -433,6 +434,7 @@ pub(crate) struct Group {
 /// What a right-click in the sidebar targeted (drives its context menu).
 #[derive(Clone)]
 pub(crate) enum SidebarTarget {
+    Folder(PathBuf),
     /// Empty sidebar space → offer "New Group".
     Empty,
     /// A pinned bookmark path → offer "Remove Bookmark".
@@ -547,6 +549,38 @@ pub(crate) enum RowRef {
 }
 
 impl Tab {
+    pub(crate) fn display_paths(&self) -> Vec<PathBuf> {
+        let dir = &self.current_dir;
+        if self.find_query.is_some() {
+            self.find_results
+                .iter()
+                .map(|&i| self.entries[i].path(dir))
+                .collect()
+        } else {
+            self.entries.iter().map(|e| e.path(dir)).collect()
+        }
+    }
+
+    pub(crate) fn preview_items(&self, display_paths: impl FnOnce() -> Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+        if self.selection.len() <= 1 {
+            let focus = self.anchor.as_ref().or_else(|| self.selection.iter().next());
+            return (focus.cloned().into_iter().collect(), 0);
+        }
+        let mut visible = display_paths();
+        visible.retain(|path| self.selection.contains(path));
+        let index = self.anchor.as_ref().and_then(|a| visible.iter().position(|p| p == a))
+            .unwrap_or(0);
+        (visible, index)
+    }
+
+    pub(crate) fn display_label(&self) -> String {
+        match &self.remote {
+            _ if self.settings => i18n::s().settings.to_owned(),
+            Some(server) if self.current_dir == Path::new("/") => server.name.clone(),
+            _ => path_label(&self.current_dir),
+        }
+    }
+
     pub(crate) fn is_finder_recents(&self) -> bool {
         self.remote.is_none() && crate::macos::is_finder_recents(&self.current_dir)
     }
@@ -752,6 +786,8 @@ pub(crate) struct Tab {
     pub(crate) scroll_handle: UniformListScrollHandle,
     /// Horizontal scroll of the columns (when they're wider than the pane).
     pub(crate) h_scroll: ScrollHandle,
+    pub(crate) gallery_scroll: ScrollHandle,
+    pub(crate) gallery_start: usize,
     /// The path bar's horizontal scroll, and the (shown path, current dir)
     /// it was last pinned for — it re-pins to the current folder's crumb
     /// whenever that changes, so a long path shows where you are.
@@ -834,6 +870,8 @@ impl Tab {
             content_gen: 0,
             scroll_handle: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
+            gallery_scroll: ScrollHandle::new(),
+            gallery_start: 0,
             crumb_scroll: ScrollHandle::new(),
             crumb_pinned: RefCell::new(None),
             path_scroll: ScrollHandle::new(),
@@ -1022,6 +1060,7 @@ pub(crate) struct FolderDrag {
 /// Payload for a tab drag: which pane/tab is being dragged.
 #[derive(Clone, Copy)]
 pub(crate) struct TabDrag {
+    pub(crate) window: gpui::WindowId,
     pub(crate) pane: usize,
     pub(crate) tab: usize,
 }

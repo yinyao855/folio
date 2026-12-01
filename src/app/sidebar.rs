@@ -54,7 +54,7 @@ impl Folio {
 
     // ----- Connect to Server -----
 
-    fn open_server_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_server_dialog(&mut self, cx: &mut Context<Self>) {
         // First run: ask how to authenticate over SSH (a permission-style
         // prompt), then open the connect dialog. Afterwards, go straight in.
         let prefs = prefs();
@@ -573,7 +573,20 @@ impl Folio {
         let (x, y, target) = self.sidebar_menu.clone().expect("only when open");
         let groups_on = prefs().groups_enabled;
         let mut items: Vec<AnyElement> = Vec::new();
+        let folder = match &target {
+            SidebarTarget::Folder(path) | SidebarTarget::Volume(path) => Some(path),
+            SidebarTarget::Bookmark(path) | SidebarTarget::GroupMember(_, path) if cached_is_dir(path) => Some(path),
+            _ => None,
+        };
+        if let Some(path) = folder.cloned() {
+            items.push(ctx_item(i18n::s().open_in_new_window, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.close_sidebar_menu(cx);
+                let path = path.clone();
+                cx.defer(move |cx| crate::open_folio_window(Some(path), false, cx));
+            })).into_any_element());
+        }
         match target {
+            SidebarTarget::Folder(_) => {}
             SidebarTarget::Empty => {
                 if groups_on {
                     items.push(
@@ -793,6 +806,11 @@ impl Folio {
             )
     }
 
+    fn persist_bookmarks(&self, cx: &mut Context<Self>) {
+        write_path_list("bookmarks.txt", &self.bookmarks);
+        cx.global_mut::<crate::SidebarPins>().bookmarks.clone_from(&self.bookmarks);
+    }
+
     /// Move bookmark `from` to position `to` (drag-and-drop / Move Up / Down).
     pub(crate) fn move_bookmark(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if from >= self.bookmarks.len() || from == to {
@@ -801,7 +819,7 @@ impl Folio {
         let item = self.bookmarks.remove(from);
         let to = to.min(self.bookmarks.len());
         self.bookmarks.insert(to, item);
-        write_path_list("bookmarks.txt", &self.bookmarks);
+        self.persist_bookmarks(cx);
         cx.notify();
     }
 
@@ -816,7 +834,7 @@ impl Folio {
     pub(super) fn bookmark_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !self.bookmarks.iter().any(|b| b == &path) {
             self.bookmarks.push(path);
-            write_path_list("bookmarks.txt", &self.bookmarks);
+            self.persist_bookmarks(cx);
             cx.notify();
         }
     }
@@ -826,7 +844,7 @@ impl Folio {
         let before = self.bookmarks.len();
         self.bookmarks.retain(|b| b != path);
         if self.bookmarks.len() != before {
-            write_path_list("bookmarks.txt", &self.bookmarks);
+            self.persist_bookmarks(cx);
             cx.notify();
         }
     }
@@ -840,12 +858,17 @@ impl Folio {
         cx.notify();
     }
 
+    fn persist_groups(&self, cx: &mut Context<Self>) {
+        save_groups(&self.groups);
+        cx.global_mut::<crate::SidebarPins>().groups.clone_from(&self.groups);
+    }
+
     /// Create a group with the given name (ignored if blank or a duplicate).
     fn create_group(&mut self, name: &str, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if !name.is_empty() && !self.groups.iter().any(|g| g.name == name) {
             self.groups.push(Group { name, paths: Vec::new() });
-            save_groups(&self.groups);
+            self.persist_groups(cx);
         }
         self.group_dialog = None;
         cx.notify();
@@ -855,7 +878,7 @@ impl Folio {
     fn delete_group(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.groups.len() {
             self.groups.remove(idx);
-            save_groups(&self.groups);
+            self.persist_groups(cx);
             cx.notify();
         }
     }
@@ -865,7 +888,7 @@ impl Folio {
         if let Some(g) = self.groups.get_mut(idx) {
             if !g.paths.contains(&path) {
                 g.paths.push(path);
-                save_groups(&self.groups);
+                self.persist_groups(cx);
                 cx.notify();
             }
         }
@@ -877,7 +900,7 @@ impl Folio {
             let before = g.paths.len();
             g.paths.retain(|p| p != path);
             if g.paths.len() != before {
-                save_groups(&self.groups);
+                self.persist_groups(cx);
                 cx.notify();
             }
         }
@@ -1217,11 +1240,16 @@ impl Folio {
             } else {
                 div().w(px(12.0)).into_any_element()
             };
+            let right_target = child.clone();
             let row = crate::ui_widgets::folder_drag_row(row, child.clone(), None, label.clone())
                 .pl(px(indent))
                 .child(tri)
                 .child(icon_element(child, true))
                 .child(div().min_w_0().overflow_hidden().child(label))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.open_sidebar_menu(ev.position.x.into(), ev.position.y.into(), SidebarTarget::Folder(right_target.clone()), cx);
+                    cx.stop_propagation();
+                }))
                 // Clicking the row (name/icon) opens the folder in the pane.
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.navigate_to(nav_target.clone(), cx);
@@ -1432,12 +1460,13 @@ impl Folio {
         // --- Recents (count is user-configurable; 0 hides the section) ---
         let recent_limit = prefs().recent_limit;
         if recent_limit > 0 && self.begin_section(&mut items, "RECENTS", i18n::s().sidebar_recents, collapsed, cx) {
-            if self.recents.is_empty() {
+            let recents = &cx.global::<crate::FolderHistory>().recents;
+            if recents.is_empty() {
                 if !collapsed {
                     items.push(empty_hint(i18n::s().no_recent_folders).into_any_element());
                 }
             } else {
-                for p in self.recents.iter().take(recent_limit) {
+                for p in recents.iter().take(recent_limit) {
                     push_nav(
                         &mut items,
                         cx,
