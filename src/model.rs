@@ -1006,7 +1006,6 @@ pub(crate) enum TextField {
     Rename,
     Path(usize),
     Find(usize),
-    Term,
     Palette,
 }
 
@@ -1103,56 +1102,6 @@ pub(crate) fn expand_path(s: &str) -> PathBuf {
     } else {
         PathBuf::from(s)
     }
-}
-
-/// Resolve a `cd` argument against `cwd` (handles `~`, absolute, relative, `..`).
-pub(crate) fn resolve_dir(cwd: &Path, arg: &str) -> PathBuf {
-    let arg = arg.trim();
-    if arg.is_empty() || arg == "~" {
-        return if arg == "~" { home_dir() } else { cwd.to_path_buf() };
-    }
-    if let Some(rest) = arg.strip_prefix("~/") {
-        return normalize_path(&home_dir().join(rest));
-    }
-    let p = PathBuf::from(arg);
-    let joined = if p.is_absolute() { p } else { cwd.join(p) };
-    normalize_path(&joined)
-}
-
-/// Lexically normalize a path, collapsing `.` and `..` without touching disk.
-fn normalize_path(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Longest common string prefix across the given strings.
-pub(crate) fn longest_common_prefix<'a>(it: impl Iterator<Item = &'a str>) -> String {
-    let mut prefix: Option<String> = None;
-    for s in it {
-        match prefix {
-            None => prefix = Some(s.to_string()),
-            Some(ref mut p) => {
-                let common: String = p
-                    .chars()
-                    .zip(s.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(a, _)| a)
-                    .collect();
-                *p = common;
-            }
-        }
-    }
-    prefix.unwrap_or_default()
 }
 
 /// One clickable row in the right-click context menu.

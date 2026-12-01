@@ -36,8 +36,6 @@ you move, and gives power users real tools instead of getting in the way.
 * 🗂️ **Tabs.** `Cmd+T` or `+`, with smooth drag to reorder and drag between panes.
 * ⚡ **Command palette (`Cmd+P`).** Millisecond fuzzy search over your home
   directory with typo tolerance, live path browsing, and quick commands.
-* ⌨️ **Terminal mode.** An optional command bar at the bottom to move through the
-  explorer like a shell (`cd` navigates, Tab autocompletes paths and commands).
 * 👁️ **Preview and Information.** Single click a file to preview it (QuickLook:
   images, PDFs, docs) and inspect its details in a side inspector.
 * 🔎 **In-place filter (`/`).** Instantly narrow the current folder, typo tolerant.
@@ -47,8 +45,7 @@ you move, and gives power users real tools instead of getting in the way.
   Gruvbox, Solarized, Tokyo Night, and bold single hue themes) plus per color
   customization, applied live.
 
-Optional features (Terminal, Preview, Information) live in **Settings › General**
-and are off by default.
+Preview and Information live in **Settings › General** and are off by default.
 
 ## Install
 

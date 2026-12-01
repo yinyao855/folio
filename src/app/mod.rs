@@ -158,11 +158,6 @@ pub(crate) struct Folio {
     ssh_ask: bool,
     /// Recently-connected server URLs (most recent first).
     server_history: Vec<String>,
-    // Terminal mode (the bottom command bar).
-    term_input: String,
-    term_output: Vec<String>,
-    term_focused: bool,
-    term_scroll: ScrollHandle,
     /// State of the self-updater's banner. `None` = up to date / not checked /
     /// dismissed.
     update: Option<UpdateStatus>,
@@ -612,10 +607,6 @@ impl Folio {
             server_dialog: None,
             ssh_ask: false,
             server_history: read_string_list("servers.txt"),
-            term_input: String::new(),
-            term_output: Vec::new(),
-            term_focused: false,
-            term_scroll: ScrollHandle::new(),
             update: None,
             inspector_closed: false,
             preview_page: 0,
@@ -1629,11 +1620,6 @@ impl Render for Folio {
         root = root.child(main_row);
         if self.has_tabs() {
             root = root.child(self.render_footer(cx));
-        }
-
-        // Terminal-mode command bar at the bottom.
-        if self.has_tabs() && prefs().terminal {
-            root = root.child(self.render_terminal_bar(cx));
         }
 
         if let Some(panel) = self.render_jobs_panel() {

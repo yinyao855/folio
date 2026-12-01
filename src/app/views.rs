@@ -769,14 +769,12 @@ impl Folio {
                     rgba(0x00000000)
                 })
             })
-            // Any press inside the pane makes it the active one (and leaves
-            // terminal input) — in the capture phase, so rows, headers, buttons
-            // and scrollbars that stop propagation can't swallow it (keyboard
-            // actions like ⇧⌘G then target the pane you clicked).
+            // Activate the clicked pane in the capture phase so rows, headers,
+            // buttons and scrollbars that stop propagation can't swallow the press.
+            // Keyboard actions like ⇧⌘G then target the pane you clicked.
             .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                if this.active_pane != pane || this.term_focused {
+                if this.active_pane != pane {
                     this.active_pane = pane;
-                    this.term_focused = false;
                     cx.notify();
                 }
             }))

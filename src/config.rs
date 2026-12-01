@@ -525,8 +525,8 @@ pub(crate) fn load_menu_style() -> MenuStyle {
 /// Persist preferences as `key=value` lines.
 pub(crate) fn save_prefs(p: &Prefs) {
     let body = format!(
-        "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\n",
-        p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key()
+        "preview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\n",
+        p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key()
     );
     write_config_file("prefs.txt", body);
 }
@@ -648,8 +648,6 @@ pub(crate) fn load_prefs() -> Prefs {
                             p.language = language;
                         }
                     }
-                    "terminal" => p.terminal = on,
-                    "term_history" => p.term_history = on,
                     "preview" => p.preview = on,
                     "preview_pages" => p.preview_pages = on,
                     "info" => p.info = on,

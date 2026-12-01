@@ -14,10 +14,6 @@ use crate::model::{SortKey, ViewMode};
 #[derive(Clone, Copy)]
 pub(crate) struct Prefs {
     pub(crate) language: Language,
-    /// Show a terminal-style command input at the bottom of the explorer.
-    pub(crate) terminal: bool,
-    /// Also show a scrollback of what you've typed / command output.
-    pub(crate) term_history: bool,
     /// Show a file preview in the inspector when a file is selected.
     pub(crate) preview: bool,
     /// Show ‹ › page arrows on multi-page PDF previews in the inspector.
@@ -77,8 +73,6 @@ impl Default for Prefs {
 impl Prefs {
     const DEFAULT: Self = Self {
         language: Language::System,
-        terminal: false,
-        term_history: false,
         preview: false,
         preview_pages: true,
         info: false,

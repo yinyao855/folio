@@ -220,10 +220,6 @@ pub(crate) struct Strings {
     pub(crate) open_folders_in_folio_desc: &'static str,
     pub(crate) filter_button: &'static str,
     pub(crate) filter_button_desc: &'static str,
-    pub(crate) terminal_mode: &'static str,
-    pub(crate) terminal_mode_desc: &'static str,
-    pub(crate) terminal_history: &'static str,
-    pub(crate) terminal_history_desc: &'static str,
     pub(crate) inspector_desc: &'static str,
     pub(crate) preview: &'static str,
     pub(crate) preview_desc: &'static str,
@@ -601,7 +597,6 @@ pub(crate) struct Strings {
     pub(crate) duplicate_tab: &'static str,
     pub(crate) close_other_tabs: &'static str,
     pub(crate) no_actions: &'static str,
-    pub(crate) terminal_placeholder: &'static str,
     pub(crate) sidebar_waterfall: &'static str,
     pub(crate) finder_recents: &'static str,
     pub(crate) show_in_enclosing_folder: &'static str,
@@ -1030,10 +1025,6 @@ messages! {
         format!("Ejected “{name}”"), format!("已推出“{name}”");
     fmt_eject_failed(name: &str, err: &str) =>
         format!("Couldn’t eject “{name}”: {err}"), format!("无法推出“{name}”：{err}");
-    fmt_terminal_missing_dir(path: &str) =>
-        format!("cd: no such directory: {path}"), format!("cd: 没有此目录：{path}");
-    fmt_terminal_error(err: &str) =>
-        format!("error: {err}"), format!("错误：{err}");
     fmt_archive_preview(n: usize) =>
         format!("Archive · {}", fmt_items(n)), format!("归档文件 · {}", fmt_items(n));
     fmt_download_failed(err: &str) =>

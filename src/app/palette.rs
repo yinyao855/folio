@@ -476,9 +476,6 @@ impl Folio {
         if self.tab_opt(p).is_some_and(|t| t.find_query.is_some()) {
             return Some(TextField::Find(p));
         }
-        if self.term_focused && prefs().terminal {
-            return Some(TextField::Term);
-        }
         if self.context_menu.is_some() {
             return None;
         }
@@ -497,7 +494,6 @@ impl Folio {
                 .as_ref()
                 .map(|b| end(if b.field == 0 { &b.a } else { &b.b }))
                 .unwrap_or_default(),
-            TextField::Term => end(&self.term_input),
             TextField::Rename => self.rename.as_ref().map(|r| (r.text.clone(), r.cursor)).unwrap_or_default(),
             TextField::Path(p) => {
                 let t = self.tab(p);
@@ -543,7 +539,6 @@ impl Folio {
                     b.field_mut().push_str(s);
                 }
             }
-            TextField::Term => self.term_input.push_str(s),
             TextField::Rename => self.rename_insert(s),
             TextField::Path(p) => self.path_insert(p, s),
             TextField::Find(p) => {
@@ -591,7 +586,6 @@ impl Folio {
                     pop(b.field_mut());
                 }
             }
-            TextField::Term => pop(&mut self.term_input),
             TextField::Rename => {
                 if let Some(r) = self.rename.as_mut() {
                     r.anchor = Some(r.cursor.saturating_sub(n));
@@ -971,13 +965,6 @@ impl Folio {
         // While the in-directory find bar is open, keys feed the filter.
         if self.active_tab_opt().is_some_and(|t| t.find_query.is_some()) {
             self.handle_find_key(ev, cx);
-            return;
-        }
-
-        // While the terminal input is focused, keys feed it (except Cmd+P, which
-        // still opens the palette).
-        if self.term_focused && prefs().terminal && !(cmd && key == "p") {
-            self.handle_term_key(ev, cx);
             return;
         }
 

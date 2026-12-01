@@ -441,7 +441,6 @@ impl Folio {
         if !self.has_tabs() {
             self.last_closed_dir = (!removed.settings && removed.remote.is_none()).then_some(removed.current_dir);
             self.collapse_anim = None;
-            self.term_focused = false;
             self.preview_req = self.preview_req.wrapping_add(1);
             self.preview_for = None;
             self.preview_last = None;
@@ -724,7 +723,6 @@ impl Folio {
         }
         self.inspector_closed = false;
         self.active_pane = pane;
-        self.term_focused = false;
         let mods = ev.modifiers();
         if mods.platform {
             self.toggle_entry(pane, path, cx);
@@ -765,7 +763,6 @@ impl Folio {
             eprintln!("[mq] begin pane={pane} at ({x:.0},{y:.0})");
         }
         self.active_pane = pane;
-        self.term_focused = false;
         self.rename = None;
         {
             let tab = self.tab_mut(pane);
@@ -1148,7 +1145,6 @@ impl Folio {
     ) {
         self.inspector_closed = false;
         self.active_pane = pane;
-        self.term_focused = false;
         let mods = ev.modifiers();
         // Cmd-click: toggle this item in a multi-selection without navigating or
         // collapsing the columns to its right (Finder-style non-contiguous pick).

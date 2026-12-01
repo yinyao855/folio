@@ -147,7 +147,7 @@ fn main() {
         set_active_theme(saved_theme);
         cx.set_global(ThemeGlobal(saved_theme));
 
-        // Load feature prefs (terminal / preview / info), all off by default.
+        // Load the saved preferences.
         let saved_prefs = load_prefs();
         SHOW_HIDDEN.store(saved_prefs.show_hidden, Ordering::Relaxed);
         set_active_prefs(saved_prefs);

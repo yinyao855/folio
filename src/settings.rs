@@ -836,32 +836,6 @@ impl Settings {
                         }),
                     )
                     .into_any_element(),
-                    toggle_row(
-                        "tg-terminal",
-                        i18n::s().terminal_mode,
-                        i18n::s().terminal_mode_desc,
-                        p.terminal,
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            let mut np = prefs();
-                            np.terminal = !np.terminal;
-                            apply_prefs(np, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-                    toggle_row(
-                        "tg-term-history",
-                        i18n::s().terminal_history,
-                        i18n::s().terminal_history_desc,
-                        p.term_history,
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            let mut np = prefs();
-                            np.term_history = !np.term_history;
-                            apply_prefs(np, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
                 ],
             ),
             settings_section(
