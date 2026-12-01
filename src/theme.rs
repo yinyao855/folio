@@ -558,8 +558,8 @@ pub(crate) fn decode_image_file(path: &Path) -> Option<Arc<RenderImage>> {
     decode_icon(&bytes)
 }
 
-pub(crate) fn clear_icon_cache() {
-    ICON_CACHE.with(|c| c.borrow_mut().clear());
+pub(crate) fn clear_icon_cache(cx: &mut gpui::App) {
+    ICON_CACHE.with(|c| crate::preview::drop_images(c.borrow_mut().drain().filter_map(|(_, img)| img), cx));
 }
 
 /// Whether the active theme is dark (picks the code-highlighting palette).

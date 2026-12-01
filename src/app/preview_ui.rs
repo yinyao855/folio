@@ -20,7 +20,7 @@ use crate::preview::{
     build_preview, build_preview_content, cache_pdf_page, cache_preview, cached_pdf_meta,
     cached_pdf_page, cached_preview, gather_info, img_el, insert_pdf_page, lookup_info, MediaField,
     lookup_pdf_count, lookup_pdf_page, lookup_preview, media_kind, PDF_COUNT_CACHE,
-    PDF_INFLIGHT, PDF_META, pdf_meta, PDF_VIEW_W, pdf_width_bucket, PdfMeta, PREVIEW_CACHE,
+    PDF_INFLIGHT, PDF_META, pdf_meta, PDF_VIEW_W, pdf_width_bucket, PdfMeta, drop_images, insert_gallery_preview,
     preview_frame, preview_note, preview_placeholder, preview_stamp,
     PREVIEW_W_DEFAULT, PreviewContent, remote_preview_temp, render_md_block, render_pdf_page,
     render_pdf_page_cg,
@@ -50,9 +50,8 @@ impl Folio {
     }
 
     /// Build a preview for `path` in the background (once), then repaint.
-    /// `force` generates it even when the Preview pref is off (Gallery view).
-    pub(super) fn ensure_preview(&mut self, path: PathBuf, force: bool, cx: &mut Context<Self>) {
-        if (!force && !prefs().preview) || lookup_preview(&path).is_some() {
+    pub(super) fn ensure_gallery_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if lookup_preview(&path).is_some() {
             return;
         }
         // The debounce follows this window's selection. Another window can
@@ -72,7 +71,7 @@ impl Folio {
                     let focused = this.panes
                         .iter()
                         .flat_map(|p| p.tabs.iter())
-                        .any(|t| t.anchor.as_deref() == Some(path.as_path()));
+                        .any(|t| t.view == ViewMode::Gallery && t.anchor.as_deref() == Some(path.as_path()));
                     if !focused {
                         this.gallery_pending.remove(&path);
                     }
@@ -86,9 +85,9 @@ impl Folio {
             let img = cx.background_spawn(async move { build_preview(&p) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.gallery_pending.remove(&path);
-                PREVIEW_CACHE.with(|c| {
-                    c.borrow_mut().insert(path, img);
-                });
+                if this.has_gallery_tabs() {
+                    drop_images(insert_gallery_preview(path, img), cx);
+                }
                 cx.notify();
             });
         })
@@ -112,9 +111,10 @@ impl Folio {
             let p = src.clone();
             let out = cx.background_spawn(async move { render_pdf_page(&p, page) }).await;
             let _ = this.update(cx, |this, cx| {
+                if this.inspector_closed { return; }
                 match out {
                     Some((img, count)) => {
-                        insert_pdf_page(path.clone(), page, Some(img));
+                        drop_images(insert_pdf_page(path.clone(), page, Some(img)), cx);
                         PDF_COUNT_CACHE.with(|c| {
                             c.borrow_mut().insert(path.clone(), count);
                         });
@@ -123,7 +123,7 @@ impl Folio {
                             this.ensure_pdf_page(path, 1, cx);
                         }
                     }
-                    None => insert_pdf_page(path, page, None),
+                    None => drop_images(insert_pdf_page(path, page, None), cx),
                 }
                 cx.notify();
             });
@@ -135,26 +135,32 @@ impl Folio {
     /// preview from that local copy, and store the result under the *remote*
     /// path so the inspector's cache lookups find it. Limited to images and
     /// PDFs under a size cap so we never pull a huge binary just to preview it.
-    pub(super) fn ensure_remote_preview(&self, remote_path: PathBuf, size: u64, cx: &mut Context<Self>) {
-        if !prefs().preview || lookup_preview(&remote_path).is_some() {
+    pub(super) fn ensure_remote_preview(&mut self, pane: usize, remote_path: PathBuf, cx: &mut Context<Self>) {
+        if !prefs().preview || (self.inspector_closed && self.tab(pane).view != ViewMode::Gallery)
+            || lookup_preview(&remote_path).is_some()
+        {
             return;
         }
-        let Some(server) = self.active_tab().remote.clone() else {
+        let Some(server) = self.tab(pane).remote.clone() else {
             return;
         };
         // Only fetch types worth previewing.
         if !is_image(&remote_path) && !is_pdf(&remote_path) {
             return;
         }
+        if self.gallery_pending.contains(&remote_path) { return; }
+        let tab = self.tab(pane);
+        let size = tab.entries.iter().find(|e| e.path(&tab.current_dir) == remote_path).map_or(0, |e| e.size);
         // Cap the download; mark oversized files unavailable so we don't retry.
         const MAX_PREVIEW_BYTES: u64 = 40 * 1024 * 1024;
         if size > MAX_PREVIEW_BYTES {
-            PREVIEW_CACHE.with(|c| c.borrow_mut().insert(remote_path, None));
+            drop_images(insert_gallery_preview(remote_path, None), cx);
             cx.notify();
             return;
         }
+        self.gallery_pending.insert(remote_path.clone());
         let use_system = prefs().ssh_use_system;
-        let want_pdf = is_pdf(&remote_path);
+        let want_pdf = !self.inspector_closed && is_pdf(&remote_path);
         cx.spawn(async move |this, cx| {
             let s = server.clone();
             let rp = remote_path.clone();
@@ -178,19 +184,21 @@ impl Folio {
                     }
                 })
                 .await;
-            let _ = this.update(cx, |_this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.gallery_pending.remove(&remote_path);
+                if this.inspector_closed && !this.has_gallery_tabs() { return; }
                 match built {
                     Some((img, pdf)) => {
-                        PREVIEW_CACHE.with(|c| c.borrow_mut().insert(remote_path.clone(), img));
-                        if let Some((pimg, count)) = pdf {
-                            insert_pdf_page(remote_path.clone(), 0, Some(pimg));
+                        drop_images(insert_gallery_preview(remote_path.clone(), img), cx);
+                        if let Some((pimg, count)) = pdf.filter(|_| !this.inspector_closed) {
+                            drop_images(insert_pdf_page(remote_path.clone(), 0, Some(pimg)), cx);
                             PDF_COUNT_CACHE
                                 .with(|c| c.borrow_mut().insert(remote_path.clone(), count));
                         }
                     }
                     // Download/build failed → cache "unavailable" (shows the icon).
                     None => {
-                        PREVIEW_CACHE.with(|c| c.borrow_mut().insert(remote_path.clone(), None));
+                        drop_images(insert_gallery_preview(remote_path, None), cx);
                     }
                 }
                 cx.notify();
@@ -207,7 +215,7 @@ impl Folio {
     /// lands; older ones are dropped when they finish. The previous preview
     /// stays up meanwhile, and a spinner shows only if the load runs long.
     pub(super) fn request_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if !prefs().preview {
+        if self.inspector_closed || !prefs().preview {
             return;
         }
         if self.preview_for.as_ref() != Some(&path) {
@@ -241,10 +249,11 @@ impl Folio {
             let content = Arc::new(content);
             let _ = this.update(cx, |this, cx| {
                 // Cache it even if superseded — moving back is then instant.
-                cache_preview(path, stamp, content.clone());
+                if this.inspector_closed { return; }
+                drop_images(cache_preview(path, stamp, content.clone()), cx);
                 if this.preview_req == req {
                     this.preview_loading = None;
-                    this.preview_last = Some(content);
+                    this.preview_last = Some(Arc::downgrade(&content));
                 }
                 cx.notify();
             });
@@ -268,6 +277,32 @@ impl Folio {
         self.media = None;
     }
 
+    fn has_gallery_tabs(&self) -> bool {
+        self.panes.iter().flat_map(|p| &p.tabs).any(|tab| tab.view == ViewMode::Gallery)
+    }
+
+    fn other_window_uses(&self, cx: &Context<Self>, uses: impl Fn(&Self) -> bool) -> bool {
+        cx.global::<crate::FolioWindows>().handles.iter()
+            .filter(|w| w.window_id() != self.window.window_id())
+            .any(|w| w.read(cx).map_or(true, &uses))
+    }
+
+    pub(super) fn trim_gallery_if_unused(&self, cx: &mut Context<Self>) {
+        if !self.has_gallery_tabs() && !self.other_window_uses(cx, Self::has_gallery_tabs) {
+            crate::preview::clear_gallery_previews(cx);
+        }
+    }
+
+    pub(super) fn inspector_did_close(&mut self, cx: &mut Context<Self>) {
+        self.media_hide();
+        self.preview_req = self.preview_req.wrapping_add(1);
+        self.preview_loading = None;
+        self.preview_last = None;
+        if !self.other_window_uses(cx, |w| !w.inspector_closed) {
+            crate::preview::clear_inspector_previews(cx);
+        }
+    }
+
     pub(super) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         let mut p = prefs();
         let had_preview = p.preview;
@@ -276,12 +311,18 @@ impl Folio {
             apply_prefs(p, cx);
         }
         if self.inspector_closed {
-            self.media_hide();
+            self.inspector_did_close(cx);
         } else {
             crate::macos::quick_look::close_if_visible();
-            if let Some(path) = self.active_tab_opt().filter(|t| t.remote.is_none()).and_then(|t| t.anchor.clone()) {
-                self.request_preview(path.clone(), cx);
-                self.ensure_info(path, cx);
+            if let Some(path) = self.active_tab_opt().and_then(|t| t.anchor.clone()) {
+                if self.active_tab().remote.is_none() {
+                    self.request_preview(path.clone(), cx);
+                    self.ensure_info(path, cx);
+                } else if lookup_preview(&path).is_none() {
+                    self.ensure_remote_preview(self.active_pane, path, cx);
+                } else if prefs().preview_pages && is_pdf(&path) {
+                    self.ensure_pdf_page(path, self.preview_page, cx);
+                }
             }
         }
         cx.notify();
@@ -335,7 +376,7 @@ impl Folio {
                 .hover(|d| d.bg(rgb(t.hover))).tooltip(crate::ui_widgets::tip(i18n::s().close_inspector))
                 .child("×").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.inspector_closed = true;
-                    this.media_hide();
+                    this.inspector_did_close(cx);
                     cx.notify();
                 })))
             .into_any_element()
@@ -367,7 +408,7 @@ impl Folio {
         let loading = self.preview_loading.as_ref().filter(|(lp, _)| lp == sel);
         let (content, stale) = match cached_preview(sel) {
             Some(c) => (Some(c), false),
-            None => (self.preview_last.clone().filter(|_| loading.is_some()), true),
+            None => (self.preview_last.as_ref().and_then(|last| last.upgrade()).filter(|_| loading.is_some()), true),
         };
         let spinner = loading.is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(120));
         let body = match content {
@@ -777,10 +818,11 @@ impl Folio {
         cx.spawn(async move |this, cx| {
             let k = key.clone();
             let img = cx.background_spawn(async move { render_pdf_page_cg(&k.0, k.1, k.2) }).await;
-            let _ = this.update(cx, |_, cx| {
-                PDF_INFLIGHT.with(|f| f.borrow_mut().remove(&key));
+            PDF_INFLIGHT.with(|f| f.borrow_mut().remove(&key));
+            let _ = this.update(cx, |this, cx| {
+                if this.inspector_closed { return; }
                 if let Some(img) = img {
-                    cache_pdf_page(key, img);
+                    drop_images(cache_pdf_page(key, img), cx);
                 }
                 cx.notify();
             });

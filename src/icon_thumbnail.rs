@@ -14,7 +14,7 @@ use crate::macos::{cloud_badged_icon, icon_element_sized};
 use crate::model::{CloudSync, Entry};
 
 const MAX_PENDING: usize = 4;
-const CACHE_CAPACITY: usize = 256;
+const CACHE_CAPACITY: usize = 128;
 
 pub(crate) fn eligible(path: &Path, is_dir: bool) -> bool {
     !is_dir
@@ -110,7 +110,7 @@ impl IconThumbnails {
             let image = cx
                 .background_spawn(async move {
                     if path.is_file() {
-                        objc2::rc::autoreleasepool(|_| crate::preview::ql_thumbnail(&path, 192.))
+                        objc2::rc::autoreleasepool(|_| crate::preview::ql_thumbnail(&path, 160.))
                     } else {
                         None
                     }
@@ -124,9 +124,7 @@ impl IconThumbnails {
                         cx.notify(view.entity_id());
                     }
                 }
-                if let Some(image) = evicted {
-                    cx.drop_image(image, None);
-                }
+                crate::preview::drop_images(evicted, cx);
             });
         })
         .detach();

@@ -402,6 +402,9 @@ impl Folio {
         let previous = self.panes.len();
         let was_active = self.panes.get(pane).is_some_and(|p| p.active == tab);
         let Some(removed) = Pane::close_tab(&mut self.panes, pane, tab) else { return };
+        if removed.view == ViewMode::Gallery {
+            self.trim_gallery_if_unused(cx);
+        }
         let collapsed = self.panes.len() < previous;
         self.active_pane = self.active_pane.min(self.panes.len() - 1);
 
@@ -542,25 +545,16 @@ impl Folio {
         // can't read them directly. Fetch a copy to a temp cache and preview
         // that (images & PDFs only, size-capped). Info (local stat) is skipped.
         if self.tab(pane).remote.is_some() {
-            let size = {
-                let tab = self.tab(pane);
-                let dir = tab.current_dir.clone();
-                tab.entries
-                    .iter()
-                    .find(|e| e.path(&dir) == path)
-                    .map(|e| e.size)
-                    .unwrap_or(0)
-            };
-            self.ensure_remote_preview(path, size, cx);
+            self.ensure_remote_preview(pane, path, cx);
             cx.notify();
             return;
         }
         // Gallery's big image uses the thumbnail cache; the pane its own.
         if self.tab(pane).view == ViewMode::Gallery {
-            self.ensure_preview(path.clone(), true, cx);
+            self.ensure_gallery_preview(path.clone(), cx);
         }
         self.request_preview(path.clone(), cx);
-        if prefs().preview && prefs().preview_pages {
+        if !self.inspector_closed && prefs().preview && prefs().preview_pages {
             self.ensure_pdf_page(path.clone(), 0, cx);
         }
         self.ensure_info(path, cx);

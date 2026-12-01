@@ -2326,19 +2326,22 @@ fn icon_thumbnail_eligibility_and_cache_limits() {
         assert!(!cache.reserve(&key(i)));
     }
     assert!(!cache.reserve(&key(4)));
-    for i in 0..4 {
+    let img = preview_test_image(1, 1);
+    cache.complete(key(0), Some(img.clone()));
+    for i in 1..4 {
         cache.complete(key(i), None);
         assert!(!cache.reserve(&key(i)), "negative result should be cached");
     }
-    for i in 4..257 {
+    for i in 4..129 {
         assert!(cache.reserve(&key(i)));
-        cache.complete(key(i), None);
+        let evicted = cache.complete(key(i), None);
+        assert_eq!(evicted, (i == 128).then(|| img.clone()));
     }
     assert!(cache.reserve(&key(0)), "oldest entry should have been evicted");
-    assert!(!cache.reserve(&key(256)));
+    assert!(!cache.reserve(&key(128)));
     let mut changed = entry.clone();
     changed.modified = Some(SystemTime::UNIX_EPOCH);
-    assert!(cache.reserve(&ThumbnailKey::new(Path::new("256.jpg"), &changed)));
+    assert!(cache.reserve(&ThumbnailKey::new(Path::new("128.jpg"), &changed)));
 }
 
 #[test]
@@ -2494,4 +2497,162 @@ fn closing_a_window_stops_its_idle_watcher() {
         assert!(start.elapsed() < Duration::from_secs(2), "idle watcher did not exit");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn preview_test_image(width: u32, height: u32) -> std::sync::Arc<gpui::RenderImage> {
+    std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+        image::RgbaImage::new(width, height),
+    )]))
+}
+
+#[test]
+fn gallery_cache_returns_replaced_and_lru_images() {
+    use crate::preview::{insert_gallery_preview, lookup_preview, remove_gallery_preview};
+    let path = |i: usize| PathBuf::from(format!("gallery/{i}"));
+    let first = preview_test_image(1, 1);
+    let second = preview_test_image(1, 1);
+    assert!(insert_gallery_preview(path(0), Some(first.clone())).is_empty());
+    assert!(insert_gallery_preview(path(1), Some(second.clone())).is_empty());
+    for i in 2..16 {
+        assert!(insert_gallery_preview(path(i), None).is_empty());
+    }
+    assert_eq!(lookup_preview(&path(0)), Some(Some(first.clone())));
+    assert_eq!(insert_gallery_preview(path(16), None), vec![second]);
+    assert_eq!(lookup_preview(&path(1)), None);
+    assert_eq!(insert_gallery_preview(path(0), None), vec![first]);
+    assert_eq!(lookup_preview(&path(0)), Some(None));
+    let img = preview_test_image(1, 1);
+    insert_gallery_preview(path(0), Some(img.clone()));
+    assert_eq!(remove_gallery_preview(&path(0)), Some(img));
+    assert_eq!(lookup_preview(&path(0)), None);
+}
+
+#[test]
+fn gallery_and_pdf_caches_enforce_32_mib() {
+    use crate::preview::{cache_pdf_page, cached_pdf_page, insert_gallery_preview, insert_pdf_page,
+        lookup_pdf_page, lookup_preview};
+    // Each cache holds exactly eight 4 MiB pages, then returns the coldest.
+    let page = preview_test_image(1024, 1024);
+    let pdf = PathBuf::from("budget.pdf");
+    let gallery = |i| PathBuf::from(format!("image-{i}"));
+    for i in 0..9 {
+        let expected = if i == 8 { vec![page.clone()] } else { Vec::new() };
+        assert_eq!(insert_gallery_preview(gallery(i), Some(page.clone())), expected);
+        assert_eq!(cache_pdf_page((pdf.clone(), i, 1024), page.clone()), expected);
+        assert_eq!(insert_pdf_page(pdf.clone(), i, Some(page.clone())), expected);
+    }
+    for i in 0..9 {
+        assert_eq!(lookup_preview(&gallery(i)).is_some(), i != 0);
+        assert_eq!(cached_pdf_page(&pdf, i, 1024).1, i != 0);
+        assert_eq!(lookup_pdf_page(&pdf, i).is_some(), i != 0);
+    }
+
+    // An uncacheable page neither evicts useful entries nor exceeds the budget.
+    let oversized = preview_test_image(2048, 4097);
+    assert_eq!(cache_pdf_page((pdf.clone(), 9, 2800), oversized.clone()), vec![oversized]);
+    assert_eq!(cached_pdf_page(&pdf, 9, 2800), (None, false));
+    assert!(cached_pdf_page(&pdf, 8, 1024).1);
+}
+
+#[test]
+fn inspector_cache_evicts_media_posters_and_images() {
+    use std::sync::Arc;
+    use crate::preview::{cache_preview, cached_preview};
+    let dir = scratch("inspector-cache");
+    let path = |i| dir.join(format!("entry-{i}"));
+    let poster = preview_test_image(1024, 1024);
+    let img = preview_test_image(1024, 1024);
+    let stamp = (None, 0);
+    let media = PreviewContent::Media {
+        poster: Some(poster.clone()), video: true, playable: false, details: Vec::new(),
+    };
+    assert!(cache_preview(path(0), stamp, Arc::new(media)).is_empty());
+    let content = Arc::new(PreviewContent::Image(img.clone()));
+    for i in 1..8 {
+        assert!(cache_preview(path(i), stamp, content.clone()).is_empty());
+    }
+    assert_eq!(cache_preview(path(8), stamp, content), vec![poster]);
+    assert!(cached_preview(&path(0)).is_none());
+    for i in 9..17 {
+        assert!(cache_preview(path(i), stamp, Arc::new(PreviewContent::Nothing)).is_empty());
+    }
+    assert!(cached_preview(&path(1)).is_some());
+    assert_eq!(cache_preview(path(17), stamp, Arc::new(PreviewContent::Nothing)), vec![img]);
+    assert!(cached_preview(&path(2)).is_none());
+    assert!(cached_preview(&path(1)).is_some());
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn file_index_caps_the_walk_and_preserves_original_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::AtomicBool;
+    use crate::search::INDEX_MAX_ENTRIES;
+    let dir = scratch("bounded-index");
+    for i in 0..10 {
+        fs::write(dir.join(format!("File-{i}")), "").unwrap();
+    }
+    assert_eq!(INDEX_MAX_ENTRIES, 300_000);
+    let index = FileIndex::build_with_limit(dir.clone(), 4, &AtomicBool::new(false));
+    assert!(index.partial);
+    assert_eq!(index.entries.len(), 4);
+    let hits = index.search("file", 10, &Frecency::default());
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|h| h.path == dir.join(&h.name) && h.path.is_file()));
+    let cancelled = FileIndex::build(dir.clone(), &AtomicBool::new(true));
+    assert!(cancelled.entries.is_empty());
+
+    let raw = dir.join(std::ffi::OsStr::from_bytes(b"report-\xff.txt"));
+    let index = FileIndex {
+        entries: vec![IndexEntry::new(&dir, raw.clone(), false)],
+        root: dir.clone(),
+        partial: false,
+    };
+    assert_eq!(index.search("report", 1, &Frecency::default())[0].path, raw);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn metadata_caches_bound_growth_and_prune_expired_stats() {
+    use crate::fs_listing::{store_column_listing, StatCache, COL_ENTRIES};
+    use crate::preview::{INFO_CACHE, PDF_META};
+    let info = gather_info(Path::new("/nonexistent-folio-test-file"));
+    for i in 0..320 {
+        let path = PathBuf::from(format!("dir/{i}"));
+        store_column_listing(path.clone(), Vec::new(), false);
+        info_cache_insert(path.clone(), info.clone(), None);
+        PDF_META.with(|c| c.borrow_mut().insert(path, (None, None)));
+        assert!(COL_ENTRIES.with(|c| c.borrow().len()) <= 64);
+        assert!(INFO_CACHE.with(|c| c.borrow().len()) <= 256);
+        assert!(PDF_META.with(|c| c.borrow().len()) <= 128);
+    }
+    let ttl = Duration::from_secs(3);
+    let mut stats = StatCache::new(ttl);
+    let now = Instant::now();
+    for i in 0..4096 {
+        stats.insert(PathBuf::from(i.to_string()), true, now);
+        assert!(stats.len() <= 2048);
+    }
+    assert!(stats.get(Path::new("4095")).is_some());
+    stats.insert("new".into(), false, now + ttl + Duration::from_millis(1));
+    assert_eq!(stats.len(), 1);
+    assert!(stats.get(Path::new("4095")).is_none());
+}
+
+#[test]
+fn search_operator_shortlist_reconstructs_ranked_paths() {
+    use crate::search::{palette_operator_search, FilterQuery};
+    let root = PathBuf::from("/u");
+    let entries = (0..600).rev().map(|i| {
+        IndexEntry::new(&root, root.join(format!("Docs/report-{i:03}.PDF")), false)
+    }).collect();
+    let index = FileIndex { entries, root, partial: false };
+    let search = |query| palette_operator_search(&FilterQuery::parse(query), Some(&index), &index.root);
+    let results = search("ext:pdf");
+    assert_eq!(results.len(), 40);
+    for (i, item) in results.iter().enumerate() {
+        let expected = index.root.join(format!("Docs/report-{i:03}.PDF"));
+        assert!(matches!(&item.action, Action::Open(path, false) if *path == expected));
+    }
+    assert_eq!(search("report-598 ext:pdf")[0].title, "report-598.PDF");
 }

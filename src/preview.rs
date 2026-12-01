@@ -16,53 +16,128 @@ use objc2_av_kit::{AVPlayerView, AVPlayerViewControlsStyle};
 use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSPDFImageRep};
 use objc2_foundation::{NSData, NSString, NSURL};
 
+use crate::fs_listing::{Fingerprint, Lru};
 use crate::fs_ops::{is_image, is_pdf};
 use crate::macos::{icon_element_sized, render_image_from_rgba};
 use crate::i18n;
 use crate::model::{format_date, format_size, kind_display_label};
 use crate::theme::{Theme, theme};
 
+const IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const PREVIEW_ENTRIES: usize = 16;
+const PDF_META_ENTRIES: usize = 128;
+
+type Thumbnail = Option<Arc<RenderImage>>;
+
+/// Small byte- and entry-bounded LRU, oldest first. All removals transfer
+/// ownership to the caller so it can also release the GPUI atlas entries.
+struct PreviewCache<K, V> {
+    entries: Vec<(K, V, usize)>,
+    capacity: usize,
+    bytes: usize,
+}
+
+impl<K: Eq, V> PreviewCache<K, V> {
+    const fn new(capacity: usize) -> Self {
+        Self { entries: Vec::new(), capacity, bytes: 0 }
+    }
+
+    fn remove(&mut self, index: usize) -> V {
+        let (_, value, cost) = self.entries.remove(index);
+        self.bytes -= cost;
+        value
+    }
+
+    fn insert(&mut self, key: K, value: V, cost: usize) -> Vec<V> {
+        let mut evicted = Vec::new();
+        if let Some(i) = self.entries.iter().position(|(k, _, _)| *k == key) {
+            evicted.push(self.remove(i));
+        }
+        if cost > IMAGE_CACHE_BYTES {
+            evicted.push(value);
+            return evicted;
+        }
+        while self.entries.len() >= self.capacity || self.bytes + cost > IMAGE_CACHE_BYTES {
+            evicted.push(self.remove(0));
+        }
+        self.bytes += cost;
+        self.entries.push((key, value, cost));
+        evicted
+    }
+
+    fn get(&mut self, matches: impl Fn(&K, &V) -> bool) -> Option<&V> {
+        let i = self.entries.iter().position(|(k, v, _)| matches(k, v))?;
+        let hit = self.entries.remove(i);
+        self.entries.push(hit);
+        Some(&self.entries.last().unwrap().1)
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = V> + '_ {
+        self.bytes = 0;
+        self.entries.drain(..).map(|(_, v, _)| v)
+    }
+}
+
+fn image_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count()).filter_map(|i| image.as_bytes(i)).map(<[u8]>::len).sum()
+}
+
+pub(crate) fn drop_images(images: impl IntoIterator<Item = Arc<RenderImage>>, cx: &mut gpui::App) {
+    let images: Vec<_> = images.into_iter().collect();
+    if !images.is_empty() {
+        // Window updates temporarily remove that window from App.windows.
+        // Defer until it is back so drop_image reaches every sprite atlas.
+        cx.defer(move |cx| {
+            for image in images {
+                cx.drop_image(image, None);
+            }
+        });
+    }
+}
+
 thread_local! {
-    /// Cache of generated file previews. `None` = generation failed/unavailable.
-    pub(crate) static PREVIEW_CACHE: RefCell<HashMap<PathBuf, Option<Arc<RenderImage>>>> =
-        RefCell::new(HashMap::new());
-    /// Cache of gathered file information.
-    pub(crate) static INFO_CACHE: RefCell<HashMap<PathBuf, FileInfo>> = RefCell::new(HashMap::new());
+    static PREVIEW_CACHE: RefCell<PreviewCache<PathBuf, Thumbnail>> =
+        const { RefCell::new(PreviewCache::new(PREVIEW_ENTRIES)) };
+    pub(crate) static INFO_CACHE: RefCell<Lru<PathBuf, (Option<Fingerprint>, FileInfo)>> =
+        RefCell::new(Lru::new(256));
+    static PDF_PAGE_CACHE: RefCell<PreviewCache<(PathBuf, usize), Thumbnail>> =
+        const { RefCell::new(PreviewCache::new(12)) };
+    pub(crate) static PDF_COUNT_CACHE: RefCell<Lru<PathBuf, usize>> =
+        RefCell::new(Lru::new(PDF_META_ENTRIES));
 }
 
-pub(crate) fn lookup_preview(path: &Path) -> Option<Option<Arc<RenderImage>>> {
-    PREVIEW_CACHE.with(|c| c.borrow().get(path).cloned())
+pub(crate) fn lookup_preview(path: &Path) -> Option<Thumbnail> {
+    PREVIEW_CACHE.with(|c| c.borrow_mut().get(|p, _| p == path).cloned())
 }
 
-thread_local! {
-    /// Rendered PDF pages for the inspector pager: (path, page) → image.
-    /// `None` = that page couldn't be rendered.
-    static PDF_PAGE_CACHE: RefCell<HashMap<(PathBuf, usize), Option<Arc<RenderImage>>>> =
-        RefCell::new(HashMap::new());
-    /// Page counts of PDFs we've rendered at least one page of.
-    pub(crate) static PDF_COUNT_CACHE: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+pub(crate) fn insert_gallery_preview(path: PathBuf, img: Thumbnail) -> Vec<Arc<RenderImage>> {
+    let cost = img.as_deref().map_or(0, image_bytes);
+    PREVIEW_CACHE.with(|c| c.borrow_mut().insert(path, img, cost)).into_iter().flatten().collect()
 }
 
-pub(crate) fn lookup_pdf_page(path: &Path, page: usize) -> Option<Option<Arc<RenderImage>>> {
-    PDF_PAGE_CACHE.with(|c| c.borrow().get(&(path.to_path_buf(), page)).cloned())
+pub(crate) fn remove_gallery_preview(path: &Path) -> Thumbnail {
+    PREVIEW_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c.entries.iter().position(|(p, _, _)| p == path)?;
+        c.remove(i)
+    })
+}
+
+pub(crate) fn clear_gallery_previews(cx: &mut gpui::App) {
+    PREVIEW_CACHE.with(|c| drop_images(c.borrow_mut().drain().flatten(), cx));
+}
+
+pub(crate) fn lookup_pdf_page(path: &Path, page: usize) -> Option<Thumbnail> {
+    PDF_PAGE_CACHE.with(|c| c.borrow_mut().get(|(p, n), _| p == path && *n == page).cloned())
 }
 
 pub(crate) fn lookup_pdf_count(path: &Path) -> Option<usize> {
-    PDF_COUNT_CACHE.with(|c| c.borrow().get(path).copied())
+    PDF_COUNT_CACHE.with(|c| c.borrow_mut().get(path).copied())
 }
 
-/// Insert a rendered page, evicting far-away pages so flipping through a long
-/// PDF can't accumulate unbounded image memory (each page is a few MB).
-pub(crate) fn insert_pdf_page(path: PathBuf, page: usize, img: Option<Arc<RenderImage>>) {
-    PDF_PAGE_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
-        if m.len() >= 12 {
-            let lo = page.saturating_sub(3);
-            let hi = page + 3;
-            m.retain(|(p, pg), _| p == &path && (lo..=hi).contains(pg));
-        }
-        m.insert((path, page), img);
-    });
+pub(crate) fn insert_pdf_page(path: PathBuf, page: usize, img: Thumbnail) -> Vec<Arc<RenderImage>> {
+    let cost = img.as_deref().map_or(0, image_bytes);
+    PDF_PAGE_CACHE.with(|c| c.borrow_mut().insert((path, page), img, cost)).into_iter().flatten().collect()
 }
 
 /// Rasterize one page of a PDF via AppKit's `NSPDFImageRep`, off the render
@@ -70,8 +145,10 @@ pub(crate) fn insert_pdf_page(path: PathBuf, page: usize, img: Option<Arc<Render
 pub(crate) fn render_pdf_page(path: &Path, page: usize) -> Option<(Arc<RenderImage>, usize)> {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    let bytes = fs::read(path).ok()?;
-    let data = NSData::with_bytes(&bytes);
+    let url = NSURL::from_file_path(path)?;
+    let data = NSData::dataWithContentsOfURL_options_error(
+        &url, objc2_foundation::NSDataReadingOptions::MappedIfSafe,
+    ).ok()?;
     let rep = NSPDFImageRep::imageRepWithData(&data)?;
     let count = rep.pageCount().max(1) as usize;
     rep.setCurrentPage(page.min(count - 1) as isize);
@@ -82,10 +159,10 @@ pub(crate) fn render_pdf_page(path: &Path, page: usize) -> Option<(Arc<RenderIma
     }
     // ~800px on the long edge: crisp at the inspector's 288px (incl. retina)
     // without ballooning the page cache.
-    let scale = (800.0 / size.width.max(size.height)).clamp(0.5, 4.0);
+    let scale = (800.0 / size.width.max(size.height)).min(4.0);
     let (w, h) = (
-        (size.width * scale).round() as isize,
-        (size.height * scale).round() as isize,
+        (size.width * scale).round().max(1.0) as isize,
+        (size.height * scale).round().max(1.0) as isize,
     );
 
     let bmp = unsafe {
@@ -122,7 +199,7 @@ pub(crate) fn render_pdf_page(path: &Path, page: usize) -> Option<(Arc<RenderIma
 }
 
 pub(crate) fn lookup_info(path: &Path) -> Option<FileInfo> {
-    INFO_CACHE.with(|c| c.borrow().get(path).cloned())
+    INFO_CACHE.with(|c| c.borrow_mut().get(path).map(|(_, info)| info.clone()))
 }
 
 /// Deterministic local temp path for previewing a remote file. Keeps the
@@ -208,21 +285,22 @@ pub(crate) enum PreviewContent {
 }
 
 impl PreviewContent {
+    fn image(&self) -> Option<&Arc<RenderImage>> {
+        match self {
+            Self::Image(img) | Self::Media { poster: Some(img), .. } => Some(img),
+            _ => None,
+        }
+    }
+
     /// Rough memory cost, for the cache budget.
     fn cost(&self) -> usize {
         match self {
-            PreviewContent::Image(img) => {
-                let s = img.size(0);
-                (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
-            }
+            PreviewContent::Image(img) => image_bytes(img),
             PreviewContent::Text { lines, .. } => lines.iter().map(|l| l.text.len() + l.spans.len() * 24 + 48).sum(),
             PreviewContent::Markdown(b) => b.len() * 256,
             PreviewContent::Table { rows, .. } => rows.iter().flatten().map(|c| c.len() + 24).sum(),
             PreviewContent::Listing { items, .. } => items.iter().map(|(n, _)| n.len() + 32).sum(),
-            PreviewContent::Media { poster, .. } => poster.as_ref().map_or(0, |img| {
-                let s = img.size(0);
-                (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
-            }),
+            PreviewContent::Media { poster, .. } => poster.as_deref().map_or(0, image_bytes),
             PreviewContent::Nothing => 0,
         }
     }
@@ -641,14 +719,9 @@ fn cgimage_bgra(img: *const std::ffi::c_void) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 thread_local! {
-    /// Built previews, most recently used last: (path, (mtime, size), content).
-    static PREVIEW_LRU: RefCell<Vec<(PathBuf, (Option<SystemTime>, u64), Arc<PreviewContent>)>> =
-        const { RefCell::new(Vec::new()) };
+    static PREVIEW_LRU: RefCell<PreviewCache<PathBuf, ((Option<SystemTime>, u64), Arc<PreviewContent>)>> =
+        const { RefCell::new(PreviewCache::new(PREVIEW_ENTRIES)) };
 }
-
-/// The cache stays under this many entries and roughly this many bytes.
-const PREVIEW_LRU_ENTRIES: usize = 48;
-const PREVIEW_LRU_BYTES: usize = 160 * 1024 * 1024;
 
 /// (mtime, size) — what a cached preview must still match to be reused.
 pub(crate) fn preview_stamp(path: &Path) -> (Option<SystemTime>, u64) {
@@ -659,26 +732,14 @@ pub(crate) fn preview_stamp(path: &Path) -> (Option<SystemTime>, u64) {
 pub(crate) fn cached_preview(path: &Path) -> Option<Arc<PreviewContent>> {
     let stamp = preview_stamp(path);
     PREVIEW_LRU.with(|c| {
-        let mut c = c.borrow_mut();
-        let ix = c.iter().position(|(p, s, _)| p == path && *s == stamp)?;
-        let hit = c.remove(ix);
-        let content = hit.2.clone();
-        c.push(hit);
-        Some(content)
+        c.borrow_mut().get(|p, (s, _)| p == path && *s == stamp).map(|(_, content)| content.clone())
     })
 }
 
-pub(crate) fn cache_preview(path: PathBuf, stamp: (Option<SystemTime>, u64), content: Arc<PreviewContent>) {
-    PREVIEW_LRU.with(|c| {
-        let mut c = c.borrow_mut();
-        c.retain(|(p, _, _)| *p != path);
-        c.push((path, stamp, content));
-        while c.len() > PREVIEW_LRU_ENTRIES
-            || (c.len() > 1 && c.iter().map(|(_, _, x)| x.cost()).sum::<usize>() > PREVIEW_LRU_BYTES)
-        {
-            c.remove(0);
-        }
-    });
+pub(crate) fn cache_preview(path: PathBuf, stamp: (Option<SystemTime>, u64), content: Arc<PreviewContent>) -> Vec<Arc<RenderImage>> {
+    let cost = content.cost();
+    PREVIEW_LRU.with(|c| c.borrow_mut().insert(path, (stamp, content), cost))
+        .into_iter().filter_map(|(_, c)| c.image().cloned()).collect()
 }
 
 // ----- PDF continuous view: Core Graphics page rendering + bounded cache ---
@@ -783,8 +844,14 @@ pub(crate) fn render_pdf_page_cg(path: &Path, page: usize, px_w: u32) -> Option<
             return None;
         }
         let (pw, ph) = cg_page_size(pg);
-        let scale = f64::from(px_w) / pw.max(1.0);
-        let (w, h) = (px_w as usize, ((ph * scale).round() as usize).clamp(1, 12_000));
+        // Allow two zoomed pages to coexist while scrolling. Scale the bitmap
+        // before allocating so even unusually tall pages fit the cache.
+        let max_pixels = (IMAGE_CACHE_BYTES / 2 / 4) as f64;
+        let scale = (f64::from(px_w) / pw.max(1.0))
+            .min((max_pixels / (pw.max(1.0) * ph.max(1.0))).sqrt())
+            .min(12_000.0 / ph.max(1.0));
+        let w = (pw * scale).floor().max(1.0) as usize;
+        let h = (ph * scale).floor().max(1.0) as usize;
         let mut buf = vec![0u8; w * h * 4];
         let cs = CGColorSpaceCreateDeviceRGB();
         let ctx = CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w * 4, cs, BGRA);
@@ -833,19 +900,16 @@ pub(crate) fn pdf_width_bucket(display_w: f32) -> u32 {
 }
 
 thread_local! {
-    pub(crate) static PDF_META: RefCell<HashMap<PathBuf, (Option<SystemTime>, Option<PdfMeta>)>> = RefCell::new(HashMap::new());
+    pub(crate) static PDF_META: RefCell<Lru<PathBuf, (Option<SystemTime>, Option<PdfMeta>)>> = RefCell::new(Lru::new(PDF_META_ENTRIES));
     /// Rendered pages, most recent last: ((path, page, width), image).
-    static PDF_PAGES: RefCell<Vec<((PathBuf, usize, u32), Arc<RenderImage>)>> = const { RefCell::new(Vec::new()) };
+    static PDF_PAGES: RefCell<PreviewCache<(PathBuf, usize, u32), Arc<RenderImage>>> = const { RefCell::new(PreviewCache::new(64)) };
     /// Pages being rendered right now (so each is requested once).
     pub(crate) static PDF_INFLIGHT: RefCell<HashSet<(PathBuf, usize, u32)>> = RefCell::new(HashSet::new());
 }
 
-/// Rendered pages stay under this many bytes in total.
-const PDF_CACHE_BYTES: usize = 220 * 1024 * 1024;
-
 pub(crate) fn cached_pdf_meta(path: &Path) -> Option<Option<PdfMeta>> {
     let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    PDF_META.with(|m| m.borrow().get(path).filter(|(t, _)| *t == mtime).map(|(_, v)| *v))
+    PDF_META.with(|m| m.borrow_mut().get(path).filter(|(t, _)| *t == mtime).map(|(_, v)| *v))
 }
 
 /// A rendered page at `width`, or the nearest other width already rendered
@@ -853,34 +917,26 @@ pub(crate) fn cached_pdf_meta(path: &Path) -> Option<Option<PdfMeta>> {
 pub(crate) fn cached_pdf_page(path: &Path, page: usize, width: u32) -> (Option<Arc<RenderImage>>, bool) {
     PDF_PAGES.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(ix) = c.iter().position(|((p, n, w), _)| p == path && *n == page && *w == width) {
-            let hit = c.remove(ix);
-            let img = hit.1.clone();
-            c.push(hit);
-            return (Some(img), true);
+        if let Some(img) = c.get(|(p, n, w), _| p == path && *n == page && *w == width) {
+            return (Some(img.clone()), true);
         }
-        let near = c
-            .iter()
-            .filter(|((p, n, _), _)| p == path && *n == page)
-            .min_by_key(|((_, _, w), _)| (i64::from(*w) - i64::from(width)).abs())
-            .map(|(_, img)| img.clone());
+        let near = c.entries.iter()
+            .filter(|((p, n, _), _, _)| p == path && *n == page)
+            .min_by_key(|((_, _, w), _, _)| w.abs_diff(width))
+            .map(|(_, img, _)| img.clone());
         (near, false)
     })
 }
 
-pub(crate) fn cache_pdf_page(key: (PathBuf, usize, u32), img: Arc<RenderImage>) {
-    PDF_PAGES.with(|c| {
-        let mut c = c.borrow_mut();
-        c.retain(|(k, _)| *k != key);
-        c.push((key, img));
-        let cost = |img: &Arc<RenderImage>| {
-            let s = img.size(0);
-            (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
-        };
-        while c.len() > 1 && c.iter().map(|(_, i)| cost(i)).sum::<usize>() > PDF_CACHE_BYTES {
-            c.remove(0);
-        }
-    });
+pub(crate) fn cache_pdf_page(key: (PathBuf, usize, u32), img: Arc<RenderImage>) -> Vec<Arc<RenderImage>> {
+    let cost = image_bytes(&img);
+    PDF_PAGES.with(|c| c.borrow_mut().insert(key, img, cost))
+}
+
+pub(crate) fn clear_inspector_previews(cx: &mut gpui::App) {
+    PREVIEW_LRU.with(|c| drop_images(c.borrow_mut().drain().filter_map(|(_, c)| c.image().cloned()), cx));
+    PDF_PAGES.with(|c| drop_images(c.borrow_mut().drain(), cx));
+    PDF_PAGE_CACHE.with(|c| drop_images(c.borrow_mut().drain().flatten(), cx));
 }
 
 thread_local! {

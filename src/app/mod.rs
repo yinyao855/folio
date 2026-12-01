@@ -65,7 +65,9 @@ use crate::ui_widgets::fps_overlay;
 #[derive(Default)]
 pub(crate) struct SearchIndex {
     files: Option<Arc<FileIndex>>,
-    building: bool,
+    walk: Option<Arc<std::sync::atomic::AtomicBool>>,
+    open_palettes: usize,
+    idle_timer: Option<Task<()>>,
     built: Option<Instant>,
     build_time: Duration,
 }
@@ -181,7 +183,7 @@ pub(crate) struct Folio {
     /// (kept, dimmed, while the next one loads).
     preview_req: u64,
     preview_loading: Option<(PathBuf, Instant)>,
-    preview_last: Option<Arc<PreviewContent>>,
+    preview_last: Option<std::sync::Weak<PreviewContent>>,
     /// The item the preview scroll positions belong to (reset on change).
     preview_for: Option<PathBuf>,
     preview_text_scroll: UniformListScrollHandle,
@@ -257,6 +259,11 @@ impl Folio {
         ensure_base_icons(); // real folder/file icons ready before first render
         ensure_sidebar_icons(); // Applications/Documents/… + Mac/home icons
         ensure_dynamic_sidebar_icons(); // cloud providers + mounted volumes
+        cx.on_release(|this, cx| {
+            if this.palette_open {
+                SearchIndex::palette_closed(cx);
+            }
+        }).detach();
         cx.on_app_quit(|this, cx| {
             this.save_session(cx);
             std::future::ready(())
@@ -267,9 +274,13 @@ impl Folio {
             cx.notify();
         })
         .detach();
-        cx.observe_global::<SearchIndex>(|this, cx| {
-            if !cx.global::<SearchIndex>().building {
-                if this.palette_open && !this.query.trim().is_empty()
+        let mut last_build = None;
+        cx.observe_global::<SearchIndex>(move |this, cx| {
+            let built = cx.global::<SearchIndex>().built;
+            if last_build == built { return; }
+            last_build = built;
+            if this.palette_open {
+                if built.is_some() && !this.query.trim().is_empty()
                     && this.selected == 0 && this.palette_actions.is_none()
                 {
                     this.refresh_palette(cx);
@@ -380,10 +391,7 @@ impl Folio {
             let mut cloud = (Vec::new(), false);
             loop {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
-                let Ok(needs_index) = this.update(cx, |_, cx| {
-                    let index = cx.global::<SearchIndex>();
-                    index.files.is_none() && !index.building
-                }) else { break };
+                if this.upgrade().is_none() { break; }
                 let (access, volumes, volumes_changed, providers) = cx.background_spawn(async move {
                     let access = crate::macos::refresh_full_disk_access();
                     let mut volumes = Vec::new();
@@ -393,7 +401,7 @@ impl Folio {
                             volumes.sort();
                         }
                     }
-                    let access_changed = access != previous_access || (access && needs_index);
+                    let access_changed = access != previous_access;
                     if access_changed {
                         crate::macos::rescan_favorites_now();
                     }
@@ -404,7 +412,7 @@ impl Folio {
                     let providers = (crate::macos::sidebar_locations().0, crate::macos::cloud_storage_needs_permission());
                     (access, volumes, volumes_changed, providers)
                 }).await;
-                let granted = access && (!previous_access || needs_index);
+                let granted = access && !previous_access;
                 let changed = access != previous_access || volumes_changed || providers != cloud;
                 previous_access = access;
                 last_volumes = volumes;
@@ -571,7 +579,7 @@ impl Folio {
         // Rebuild icons when the icon pack changes.
         cx.observe_global::<IconPackGlobal>(|this, cx| {
             set_active_icon_pack(cx.global::<IconPackGlobal>().0.clone());
-            clear_icon_cache();
+            clear_icon_cache(cx);
             ensure_base_icons();
             ensure_sidebar_icons();
             ensure_dynamic_sidebar_icons();
@@ -685,7 +693,7 @@ impl Folio {
 
     pub(crate) fn run_dock_action(&mut self, action: crate::DockAction, window: &mut Window, cx: &mut Context<Self>) {
         use crate::DockAction;
-        self.palette_open = false;
+        self.close_palette(cx);
         self.context_menu = None;
         self.sidebar_menu = None;
         let pane = self.active_pane;
@@ -1255,12 +1263,11 @@ impl Folio {
                         None => None,
                     }
                 };
-                ICON_CACHE.with(|cache| {
-                    cache.borrow_mut().insert(key, built);
-                });
-                // Repaint so the freshly-built icon appears; stop if the view
-                // is gone. (The decode already happened off-thread above.)
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this.update(cx, |_, cx| {
+                    let old = ICON_CACHE.with(|cache| cache.borrow_mut().insert(key, built));
+                    crate::preview::drop_images(old.flatten(), cx);
+                    cx.notify();
+                }).is_err() {
                     break;
                 }
             }
@@ -1270,7 +1277,7 @@ impl Folio {
 
     /// The canvas: one full-width pane, or two panes split by a draggable
     /// divider, plus a right-edge drop zone (shown while dragging a tab).
-    fn render_content(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_content(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut row = div().flex_1().flex().min_w_0().h_full().relative();
 
         if self.panes.len() == 1 {

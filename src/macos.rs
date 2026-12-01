@@ -609,32 +609,20 @@ pub(crate) fn is_dataless(path: &Path) -> bool {
 /// local metadata read (cloud placeholders live on-disk; only their bytes are
 /// remote), so it's fast on the main thread — no network blocking like a dead
 /// mount, hence no background dance.
-pub(crate) static DATALESS_STAT: OnceLock<Mutex<HashMap<PathBuf, (bool, Instant)>>> = OnceLock::new();
+pub(crate) static DATALESS_STAT: OnceLock<Mutex<crate::fs_listing::StatCache>> = OnceLock::new();
 
 pub(crate) fn cached_dataless(path: &Path) -> bool {
     const TTL: Duration = Duration::from_secs(3);
-    let map = DATALESS_STAT.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((v, at)) = map.lock().unwrap().get(path).copied() {
+    let map = DATALESS_STAT.get_or_init(|| Mutex::new(crate::fs_listing::StatCache::new(TTL)));
+    if let Some((v, at)) = map.lock().unwrap().get(path) {
         if at.elapsed() <= TTL {
             return v;
         }
     }
     let v = is_dataless(path);
-    let mut m = map.lock().unwrap();
-    // Bounded: past the cap, drop expired entries (and if that's not enough,
-    // everything — it's only a 3 s TTL cache).
-    if m.len() >= DATALESS_STAT_CAP {
-        m.retain(|_, (_, at)| at.elapsed() <= TTL);
-        if m.len() >= DATALESS_STAT_CAP {
-            m.clear();
-        }
-    }
-    m.insert(path.to_path_buf(), (v, Instant::now()));
+    map.lock().unwrap().insert(path.to_owned(), v, Instant::now());
     v
 }
-
-/// Most paths `DATALESS_STAT` holds.
-const DATALESS_STAT_CAP: usize = 20_000;
 
 /// Files to act on for a cloud download/evict: `path` itself when it's a file,
 /// or the matching descendants when it's a folder. `want_dataless` selects

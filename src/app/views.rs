@@ -698,7 +698,7 @@ impl Folio {
 
     /// Render one pane: tab strip → path bar → column header → virtualized
     /// listing + scrollbar, plus the right-edge split drop zone.
-    pub(super) fn render_pane(&self, pane: usize, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_pane(&mut self, pane: usize, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.pane_has_tabs(pane) {
             let t = theme();
             let s = i18n::s();
@@ -1319,7 +1319,7 @@ impl Folio {
     }
 
     /// The Gallery view body: a large preview on top + a filmstrip below.
-    fn render_gallery_body(&self, pane: usize, cx: &Context<Self>) -> AnyElement {
+    fn render_gallery_body(&mut self, pane: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
         let tab = self.tab(pane);
         let pane_dir = tab.current_dir.clone();
@@ -1345,8 +1345,17 @@ impl Folio {
                         .child(img(ImageSource::Render(handle)).size_full().object_fit(ObjectFit::Contain))
                         .into_any_element()
                 }
-                // Not ready yet or unavailable → show the file's large icon.
-                _ => icon_element_sized(p, false, 128.0),
+                miss => {
+                    // A hidden tab's preview may have been evicted while it was away.
+                    if miss.is_none() {
+                        if tab.remote.is_some() {
+                            self.ensure_remote_preview(pane, p.clone(), cx);
+                        } else {
+                            self.ensure_gallery_preview(p.clone(), cx);
+                        }
+                    }
+                    icon_element_sized(p, false, 128.0)
+                }
             },
             None => div()
                 .text_color(rgb(t.text_dim))
@@ -1358,6 +1367,7 @@ impl Folio {
                 .into_any_element(),
         };
 
+        let tab = self.tab(pane);
         // Keep the filmstrip bounded while allowing keyboard navigation through every item.
         let mut strip: Vec<AnyElement> = Vec::new();
         let filtered = tab.find_query.as_ref().map(|_| tab.find_results.as_slice());

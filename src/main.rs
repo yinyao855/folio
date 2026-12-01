@@ -465,7 +465,6 @@ fn build_folio_window(
                 let mut finder = Folio::new(initial_dir.unwrap_or_else(load_last_dir), handle, cx);
                 finder.panes[0].tabs[0].remote = remote;
                 finder.prewarm_icons(cx);
-                finder.refresh_index_if_stale(cx);
                 if restore_session {
                     finder.check_for_update(cx);
                     finder.restore_session();

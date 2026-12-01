@@ -35,7 +35,7 @@ use crate::model::{
     mode_string, path_label, Rename, RENAME_ERR_COLOR, ViewMode,
 };
 use crate::prefs::prefs;
-use crate::preview::{gather_info, INFO_CACHE, PREVIEW_CACHE};
+use crate::preview::{drop_images, gather_info, remove_gallery_preview};
 use crate::sftp::{sftp_delete, sftp_rename};
 use crate::templates::{
     create_custom_file, create_file_from_bytes, create_file_from_user_template,
@@ -2089,16 +2089,15 @@ impl Folio {
 
     /// After an in-place edit, drop stale caches and refresh the listing.
     fn refresh_after_edit(&mut self, pane: usize, path: PathBuf, cx: &mut Context<Self>) {
-        PREVIEW_CACHE.with(|c| {
-            c.borrow_mut().remove(&path);
-        });
-        INFO_CACHE.with(|c| {
-            c.borrow_mut().remove(&path);
-        });
+        drop_images(remove_gallery_preview(&path), cx);
+        crate::fs_listing::info_cache_forget(&path);
         self.refresh_pane(pane, cx);
         if self.tab(pane).anchor.as_deref() == Some(path.as_path()) {
-            let gallery = self.tab(pane).view == ViewMode::Gallery;
-            self.ensure_preview(path.clone(), gallery, cx);
+            if self.tab(pane).view == ViewMode::Gallery {
+                self.ensure_gallery_preview(path.clone(), cx);
+            } else {
+                self.request_preview(path.clone(), cx);
+            }
             self.ensure_info(path, cx);
         }
     }

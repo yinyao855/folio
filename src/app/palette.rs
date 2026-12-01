@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -32,13 +33,43 @@ use crate::ui_widgets::{palette_hint, static_scrollbar_thumb};
 use super::{Folio, SearchIndex};
 
 
-impl Folio {
+impl SearchIndex {
+    pub(super) fn palette_closed(cx: &mut gpui::App) {
+        let index = cx.global_mut::<Self>();
+        index.open_palettes -= 1;
+        if index.open_palettes != 0 {
+            return;
+        }
+        let task = cx.spawn(async |cx| {
+            cx.background_executor().timer(Duration::from_secs(180)).await;
+            let _ = cx.update(|cx| {
+                let index = cx.global_mut::<Self>();
+                index.files = None;
+                index.built = None;
+                if let Some(walk) = index.walk.take() {
+                    walk.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        cx.global_mut::<Self>().idle_timer = Some(task);
+    }
+}
 
-    /// Build once for all windows. A stale index keeps serving queries until the
-    /// replacement is ready, even if the window that started the walk closes.
-    pub(crate) fn refresh_index_if_stale(&mut self, cx: &mut Context<Self>) {
+impl Folio {
+    fn open_palette(&mut self, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            self.palette_open = true;
+            let index = cx.global_mut::<SearchIndex>();
+            index.open_palettes += 1;
+            index.idle_timer = None;
+        }
+        self.refresh_index_if_stale(cx);
+    }
+
+    /// Share one on-demand walk across all windows.
+    pub(super) fn refresh_index_if_stale(&mut self, cx: &mut Context<Self>) {
         let index = cx.global::<SearchIndex>();
-        if index.building || !crate::macos::has_full_disk_access() {
+        if !self.palette_open || index.walk.is_some() || !crate::macos::has_full_disk_access() {
             return;
         }
         let max_age = if self.index_dirty {
@@ -49,38 +80,51 @@ impl Folio {
         if index.built.is_some_and(|built| built.elapsed() < max_age) {
             return;
         }
-        cx.global_mut::<SearchIndex>().building = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let index = cx.global_mut::<SearchIndex>();
+        index.files = None;
+        index.built = None;
+        index.walk = Some(cancel.clone());
         self.index_dirty = false;
-        cx.spawn(async move |_, cx| {
+        gpui::App::spawn(cx, async move |cx| {
             let started = Instant::now();
-            let files = cx.background_spawn(async { FileIndex::build(home_dir()) }).await;
-            let _ = cx.update(|cx| cx.set_global(SearchIndex {
-                files: Some(Arc::new(files)),
-                built: Some(Instant::now()),
-                build_time: started.elapsed(),
-                building: false,
-            }));
+            let worker = cancel.clone();
+            let files = cx.background_spawn(async move { FileIndex::build(home_dir(), &worker) }).await;
+            let _ = cx.update(|cx| {
+                if !cancel.load(Ordering::Relaxed) {
+                    let index = cx.global_mut::<SearchIndex>();
+                    index.files = Some(Arc::new(files));
+                    index.built = Some(Instant::now());
+                    index.build_time = started.elapsed();
+                    index.walk = None;
+                }
+            });
         }).detach();
     }
 
     // ----- command palette (Cmd+P) -----
 
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = !self.palette_open;
         if self.palette_open {
-            self.query.clear();
-            self.query_cursor = 0;
-            self.query_anchor = None;
-            self.palette_hist_pos = None;
-            self.selected = 0;
-            self.refresh_palette(cx);
-            self.refresh_index_if_stale(cx);
-            window.focus(&self.focus);
+            self.close_palette(cx);
+            return;
         }
+        self.open_palette(cx);
+        self.query.clear();
+        self.query_cursor = 0;
+        self.query_anchor = None;
+        self.palette_hist_pos = None;
+        self.selected = 0;
+        self.refresh_palette(cx);
+        window.focus(&self.focus);
         cx.notify();
     }
 
-    fn close_palette(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_palette(&mut self, cx: &mut Context<Self>) {
+        if !self.palette_open { return; }
+        SearchIndex::palette_closed(cx);
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.palette_items.clear();
         self.palette_open = false;
         self.palette_actions = None;
         cx.notify();
@@ -99,7 +143,7 @@ impl Folio {
         cx: &mut Context<Self>,
     ) {
         self.active_pane = pane;
-        self.palette_open = true;
+        self.open_palette(cx);
         self.query.clear();
         self.query_cursor = 0;
         self.query_anchor = None;

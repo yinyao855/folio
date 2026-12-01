@@ -570,7 +570,11 @@ impl Folio {
     pub(super) fn set_view(&mut self, pane: usize, mode: ViewMode, cx: &mut Context<Self>) {
         if !self.pane_has_tabs(pane) { return; }
         self.active_pane = pane;
+        let left_gallery = self.tab(pane).view == ViewMode::Gallery && mode != ViewMode::Gallery;
         self.tab_mut(pane).view = mode;
+        if left_gallery {
+            self.trim_gallery_if_unused(cx);
+        }
         // Gallery needs a focused item + its preview to show something at once.
         if mode == ViewMode::Gallery {
             let sel = self.tab(pane).anchor.clone().or_else(|| {
@@ -587,7 +591,7 @@ impl Folio {
                     self.focus_entry(pane, p, cx);
                 } else {
                     self.tab_mut(pane).anchor = Some(p.clone());
-                    self.ensure_preview(p, true, cx);
+                    self.ensure_gallery_preview(p, cx);
                 }
             }
         }
@@ -681,7 +685,7 @@ impl Folio {
             panel.show(items, index);
             if !self.inspector_closed {
                 self.inspector_closed = true;
-                self.media_hide();
+                self.inspector_did_close(cx);
                 cx.notify();
             }
         }

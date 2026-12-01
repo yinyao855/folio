@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{AnyElement, FontWeight, prelude::*, rgb};
@@ -536,11 +537,11 @@ fn fuzzy_score(needle: &str, haystack: &str) -> Option<i32> {
 
 /// One entry in the in-memory file index.
 pub(crate) struct IndexEntry {
-    path: PathBuf,
+    relative: Box<Path>,
     is_dir: bool,
     /// The path relative to the index root, folded (`fold_chars`) once at
     /// build time so a keystroke never re-folds or allocates per entry.
-    key: Utf32String,
+    folded: Option<Utf32String>,
     /// Char offset in `key` where the basename starts.
     name_start: u32,
     /// Path components below the root (1 = directly inside it).
@@ -549,21 +550,30 @@ pub(crate) struct IndexEntry {
 
 impl IndexEntry {
     pub(crate) fn new(root: &Path, path: PathBuf, is_dir: bool) -> Self {
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let rel = relative.to_string_lossy();
         let depth = rel.matches('/').count().saturating_add(1).min(u16::MAX as usize) as u16;
-        let (key, name_start) = fold_key(&rel);
+        let (folded, name_start) = fold_key(&rel);
         IndexEntry {
-            path,
+            relative: relative.into(),
             is_dir,
-            key,
+            folded,
             name_start,
             depth,
         }
     }
 
+    fn key(&self) -> Utf32Str<'_> {
+        match &self.folded {
+            Some(key) => key.slice(..),
+            // fold_key borrows the original bytes only for already-folded ASCII.
+            None => Utf32Str::Ascii(self.relative.as_os_str().as_encoded_bytes()),
+        }
+    }
+
     /// The display basename (derived on demand; only a few are shown).
     fn name(&self) -> String {
-        self.path
+        self.relative
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -574,7 +584,7 @@ impl IndexEntry {
 /// fuzzy search without spawning Spotlight.
 pub(crate) struct FileIndex {
     pub(crate) entries: Vec<IndexEntry>,
-    /// What `IndexEntry::key` paths are relative to (home).
+    /// Base for the original relative paths (home).
     pub(crate) root: PathBuf,
     /// The walk hit `INDEX_MAX_ENTRIES` or `INDEX_TIME_BUDGET` and stopped
     /// early, so some files are missing (surfaced in the palette footer).
@@ -583,7 +593,7 @@ pub(crate) struct FileIndex {
 
 /// Hard caps on one index build, so a pathological tree (a huge synced drive,
 /// a runaway generated folder) can't eat unbounded memory or walk forever.
-const INDEX_MAX_ENTRIES: usize = 1_000_000;
+pub(crate) const INDEX_MAX_ENTRIES: usize = 300_000;
 const INDEX_TIME_BUDGET: Duration = Duration::from_secs(300);
 /// Index freshness (see `refresh_index_if_stale`).
 pub(crate) const INDEX_MAX_AGE: Duration = Duration::from_secs(60);
@@ -621,9 +631,13 @@ const SKIP_DIRS: &[&str] = &[
 impl FileIndex {
     /// Walk `root` in parallel (jwalk), skipping hidden dirs and noise dirs,
     /// into a flat list. Runs off the UI thread.
-    pub(crate) fn build(root: PathBuf) -> Self {
+    pub(crate) fn build(root: PathBuf, cancelled: &AtomicBool) -> Self {
+        Self::build_with_limit(root, INDEX_MAX_ENTRIES, cancelled)
+    }
+
+    pub(crate) fn build_with_limit(root: PathBuf, limit: usize, cancelled: &AtomicBool) -> Self {
         // Leave a couple of cores for the UI thread so the (still fairly large)
-        // first-launch walk can't starve rendering and make Cmd+P feel frozen.
+        // first palette walk can't starve rendering and make Cmd+P feel frozen.
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get().saturating_sub(2)).max(2))
             .unwrap_or(2);
@@ -683,7 +697,7 @@ impl FileIndex {
         let mut walk = walker.into_iter();
         for seen in 0usize.. {
             let Some(entry) = walk.next() else { break };
-            if entries.len() >= INDEX_MAX_ENTRIES
+            if entries.len() >= limit || cancelled.load(Ordering::Relaxed)
                 || (seen % 4096 == 4095 && Instant::now() >= deadline)
             {
                 partial = true;
@@ -700,6 +714,7 @@ impl FileIndex {
             let is_dir = e.file_type().is_dir();
             entries.push(IndexEntry::new(&root, e.path(), is_dir));
         }
+        entries.shrink_to_fit();
         FileIndex {
             entries,
             root,
@@ -738,7 +753,7 @@ impl FileIndex {
                 .iter()
                 .filter(|&&(_, i)| {
                     let e = &self.entries[i];
-                    name_signals(e.key.slice(e.name_start as usize..), needle) > 0
+                    name_signals(e.key().slice(e.name_start as usize..), needle) > 0
                 })
                 .count();
             if solid < limit {
@@ -752,9 +767,11 @@ impl FileIndex {
             }
         }
 
-        for (r, i) in ranked.iter_mut() {
-            let e = &self.entries[*i];
-            *r += frecency.bias(&e.path, e.is_dir);
+        if !frecency.folders.is_empty() {
+            for (r, i) in &mut ranked {
+                let e = &self.entries[*i];
+                *r += frecency.bias(&self.root.join(&e.relative), e.is_dir);
+            }
         }
         ranked.sort_unstable_by(|a, b| {
             b.0.cmp(&a.0)
@@ -769,10 +786,11 @@ impl FileIndex {
                 .into_iter()
                 .map(|(_, i)| {
                     let e = &self.entries[i];
-                    let (title_hl, subtitle_hl) = highlight_hit(&q, &self.root, &e.path, m);
+                    let path = self.root.join(&e.relative);
+                    let (title_hl, subtitle_hl) = highlight_hit(&q, &self.root, &path, m);
                     SearchHit {
                         name: e.name(),
-                        path: e.path.clone(),
+                        path,
                         is_dir: e.is_dir,
                         title_hl,
                         subtitle_hl,
@@ -785,7 +803,7 @@ impl FileIndex {
     /// Folded basename length (chars) of entry `i`: the rank tie-breaker.
     fn name_len(&self, i: usize) -> u32 {
         let e = &self.entries[i];
-        e.key.len() as u32 - e.name_start
+        e.key().len() as u32 - e.name_start
     }
 
     /// Score every entry with `rank` across the rayon pool, keeping only the
@@ -930,8 +948,8 @@ impl PathQuery {
 
 /// Text rank of one entry, or `None` if a term misses or an exclusion hits.
 fn rank_index_entry(q: &PathQuery, e: &IndexEntry, m: &mut Matcher) -> Option<i64> {
-    let key = e.key.slice(..);
-    let name = e.key.slice(e.name_start as usize..);
+    let key = e.key();
+    let name = e.key().slice(e.name_start as usize..);
     for x in &q.exclusions {
         x.score(key, m)?; // negative atoms score None when they match
     }
@@ -1040,12 +1058,12 @@ fn rank_typo(
     e: &IndexEntry,
     m: &mut Matcher,
 ) -> Option<i64> {
-    let name = e.key.slice(e.name_start as usize..);
+    let name = e.key().slice(e.name_start as usize..);
     let sim = name_bigram_dice(bigrams, name);
     if sim < 0.5 {
         return None;
     }
-    let key = e.key.slice(..);
+    let key = e.key();
     for x in &q.exclusions {
         x.score(key, m)?;
     }
@@ -1104,11 +1122,12 @@ pub(crate) fn fold_query(text: &str) -> String {
 }
 
 /// Fold a home-relative path into a matcher key + basename char offset.
-fn fold_key(rel: &str) -> (Utf32String, u32) {
+fn fold_key(rel: &str) -> (Option<Utf32String>, u32) {
     if rel.is_ascii() {
-        let s = rel.to_ascii_lowercase();
-        let name_start = s.rfind('/').map_or(0, |i| i + 1) as u32;
-        return (Utf32String::Ascii(s.into_boxed_str()), name_start);
+        let folded = rel.bytes().any(|b| b.is_ascii_uppercase())
+            .then(|| Utf32String::Ascii(rel.to_ascii_lowercase().into_boxed_str()));
+        let name_start = rel.rfind('/').map_or(0, |i| i + 1) as u32;
+        return (folded, name_start);
     }
     let chars = fold_chars(rel, None);
     let name_start = chars.iter().rposition(|&c| c == '/').map_or(0, |i| i + 1) as u32;
@@ -1119,7 +1138,7 @@ fn fold_key(rel: &str) -> (Utf32String, u32) {
     } else {
         Utf32String::Unicode(chars.into_boxed_slice())
     };
-    (key, name_start)
+    (Some(key), name_start)
 }
 
 /// Match ranges for one hit as byte ranges into its title (the basename) and
@@ -1461,63 +1480,51 @@ pub(crate) fn palette_operator_search(
     index: Option<&FileIndex>,
     home: &Path,
 ) -> Vec<PaletteItem> {
-    // 1. Raw candidates: Spotlight content hits, else the whole name index.
-    let mut cands: Vec<(String, PathBuf, bool)> = Vec::new();
-    if let Some(term) = &fq.content {
-        for p in mdfind_content(home, term).into_iter().take(4000) {
-            let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            let is_dir = p.is_dir();
-            cands.push((name, p, is_dir));
-        }
-    } else if let Some(idx) = index {
-        cands.reserve(idx.entries.len());
-        for e in &idx.entries {
-            cands.push((e.name(), e.path.clone(), e.is_dir));
-        }
-    }
-
-    // 2. Cheap filter (kind/ext) + optional name ranking — no disk I/O.
+    // Keep the best candidates as borrowed paths, preserving traversal order
+    // on ties. Only the metadata shortlist needs absolute paths.
     let has_text = !fq.text.is_empty();
-    let mut scored: Vec<(i32, String, PathBuf, bool)> = Vec::new();
-    for (name, path, is_dir) in cands {
+    let mut scored = BinaryHeap::new();
+    let spotlight;
+    let candidates: Box<dyn Iterator<Item = (&Path, bool)> + '_> = if let Some(term) = &fq.content {
+        spotlight = mdfind_content(home, term);
+        Box::new(spotlight.iter().take(4000).map(|p| (p.as_path(), p.is_dir())))
+    } else if let Some(idx) = index {
+        Box::new(idx.entries.iter().map(|e| (e.relative.as_ref(), e.is_dir)))
+    } else {
+        return Vec::new();
+    };
+    for (order, (path, is_dir)) in candidates.enumerate() {
+        let Some(name) = path.file_name() else { continue };
+        let name = name.to_string_lossy();
         if !fq.kinds.is_empty() && !fq.kinds.iter().any(|k| k.matches(&name, is_dir)) {
             continue;
         }
-        if !fq.exts.is_empty() {
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase());
-            match ext {
-                Some(e) if fq.exts.iter().any(|x| x == &e) => {}
-                _ => continue,
-            }
+        if !fq.exts.is_empty() && !Path::new(name.as_ref()).extension()
+            .and_then(|e| e.to_str()).is_some_and(|e| fq.exts.contains(&e.to_lowercase()))
+        {
+            continue;
         }
-        let score = if has_text {
-            match find_score(&fq.text, &name) {
-                Some(s) => s,
-                None => continue,
-            }
+        let rank = if has_text {
+            let Some(score) = find_score(&fq.text, &name) else { continue };
+            (Reverse(score), name.len(), String::new())
         } else {
-            0
+            (Reverse(0), 0, name.to_lowercase())
         };
-        scored.push((score, name, path, is_dir));
+        scored.push((rank, order, path, is_dir));
+        if scored.len() > 400 {
+            scored.pop();
+        }
     }
 
-    // 3. Rank, then cap before the (potentially) stat-heavy stage.
-    if has_text {
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
-    } else {
-        scored.sort_by_cached_key(|(_, name, ..)| name.to_lowercase());
-    }
-    scored.truncate(400);
-
-    // 4. Apply size/date (needs metadata) only to the survivors.
     let need_meta = fq.size.is_some() || fq.after.is_some() || fq.before.is_some();
     let mut out = Vec::new();
-    for (_, name, path, is_dir) in scored {
+    for (_, _, path, is_dir) in scored.into_sorted_vec() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let path = if let Some(idx) = index.filter(|_| fq.content.is_none()) {
+            idx.root.join(path)
+        } else {
+            path.to_owned()
+        };
         if need_meta {
             let md = fs::metadata(&path).ok();
             let size = md.as_ref().map(|m| m.len()).unwrap_or(0);

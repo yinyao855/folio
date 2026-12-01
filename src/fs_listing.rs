@@ -92,6 +92,7 @@ impl<K: std::hash::Hash + Eq, V> Lru<K, V> {
         self.map.remove(k).map(|(v, _)| v)
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
@@ -152,33 +153,12 @@ fn forget_folder_sizes_above(path: &Path) {
     }
 }
 
-thread_local! {
-    /// Fingerprint + last-use tick for each `INFO_CACHE` entry, so a reload
-    /// can drop info for files that changed and the cache stays bounded.
-    static INFO_META: RefCell<Lru<PathBuf, Option<Fingerprint>>> = RefCell::new(Lru::new(INFO_CACHE_CAP));
-}
-
-/// How many files' gathered info is kept.
-const INFO_CACHE_CAP: usize = 1024;
-
-/// Cache gathered info for `path`, stamped with its fingerprint. Info evicted
-/// from the bounded metadata map is dropped from `INFO_CACHE` too.
+/// Store the fingerprint with the info so validation and eviction are atomic.
 pub(crate) fn info_cache_insert(path: PathBuf, info: FileInfo, fp: Option<Fingerprint>) {
-    INFO_META.with(|m| {
-        let mut m = m.borrow_mut();
-        m.insert(path.clone(), fp);
-        INFO_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            c.insert(path, info);
-            if c.len() > m.len() {
-                c.retain(|k, _| m.map.contains_key(k));
-            }
-        });
-    });
+    INFO_CACHE.with(|c| c.borrow_mut().insert(path, (fp, info)));
 }
 
-fn info_cache_forget(path: &Path) {
-    INFO_META.with(|m| m.borrow_mut().remove(path));
+pub(crate) fn info_cache_forget(path: &Path) {
     INFO_CACHE.with(|c| c.borrow_mut().remove(path));
 }
 
@@ -211,9 +191,9 @@ pub(crate) fn validate_listing_caches(dir: &Path, entries: &[Entry]) {
         .filter(|(p, _)| in_listing(p))
         .map(|(p, ((mtime, _), _))| (p.clone(), *mtime))
         .collect();
-    let cached_info: Vec<_> = INFO_META.with(|m| m.borrow().map.iter()
+    let cached_info: Vec<_> = INFO_CACHE.with(|m| m.borrow().map.iter()
         .filter(|(p, _)| in_listing(p))
-        .map(|(p, (fp, _))| (p.clone(), *fp))
+        .map(|(p, ((fp, _), _))| (p.clone(), *fp))
         .collect());
     if cached_sizes.is_empty() && cached_info.is_empty() {
         return;
@@ -266,43 +246,69 @@ pub(crate) fn dir_total_size(dir: &Path) -> u64 {
     total
 }
 
+pub(crate) const STAT_CAP: usize = 2048;
+
+/// Small TTL cache shared by the sidebar and cloud badge stat paths. Sweep
+/// expired values once per TTL and batch-evict cold keys at capacity.
+pub(crate) struct StatCache {
+    values: Lru<PathBuf, (bool, Instant)>,
+    last_sweep: Instant,
+    ttl: Duration,
+}
+
+impl StatCache {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self { values: Lru::new(STAT_CAP), last_sweep: Instant::now(), ttl }
+    }
+
+    pub(crate) fn get(&mut self, path: &Path) -> Option<(bool, Instant)> {
+        self.values.get(path).copied()
+    }
+
+    pub(crate) fn remove(&mut self, path: &Path) {
+        self.values.remove(path);
+    }
+
+    pub(crate) fn insert(&mut self, path: PathBuf, value: bool, now: Instant) {
+        if now.duration_since(self.last_sweep) >= self.ttl || self.values.map.len() >= STAT_CAP {
+            self.values.map.retain(|_, ((_, at), _)| now.duration_since(*at) <= self.ttl);
+            self.last_sweep = now;
+        }
+        self.values.insert(path, (value, now));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+}
+
 /// `stat` results for sidebar rows (bookmarks, group members, favorites),
 /// cached so `render` never touches the filesystem per frame — a single dead
 /// network bookmark would otherwise freeze every repaint. Stale entries are
 /// re-checked on a background thread.
-static DIR_STAT: OnceLock<Mutex<HashMap<PathBuf, (bool, Instant)>>> = OnceLock::new();
+static DIR_STAT: OnceLock<Mutex<StatCache>> = OnceLock::new();
 static DIR_STAT_SCANNING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn cached_is_dir(path: &Path) -> bool {
-    const TTL: Duration = Duration::from_secs(3);
-    let map = DIR_STAT.get_or_init(|| Mutex::new(HashMap::new()));
-    let hit = map.lock().unwrap().get(path).copied();
+    const FRESH: Duration = Duration::from_secs(3);
+    let map = DIR_STAT.get_or_init(|| Mutex::new(StatCache::new(Duration::from_secs(60))));
+    let hit = map.lock().unwrap().get(path);
     match hit {
         Some((v, at)) => {
-            if at.elapsed() > TTL && !DIR_STAT_SCANNING.swap(true, Ordering::SeqCst) {
-                std::thread::spawn(|| {
-                    let map = DIR_STAT.get().unwrap();
-                    let stale: Vec<PathBuf> = {
-                        let m = map.lock().unwrap();
-                        m.iter()
-                            .filter(|(_, (_, at))| at.elapsed() > TTL)
-                            .map(|(p, _)| p.clone())
-                            .collect()
-                    };
-                    for p in stale {
-                        let v = p.is_dir(); // may block; we're off-thread
-                        map.lock().unwrap().insert(p, (v, Instant::now()));
-                    }
+            if at.elapsed() > FRESH && !DIR_STAT_SCANNING.swap(true, Ordering::SeqCst) {
+                let path = path.to_owned();
+                std::thread::spawn(move || {
+                    let v = path.is_dir();
+                    map.lock().unwrap().insert(path, v, Instant::now());
                     DIR_STAT_SCANNING.store(false, Ordering::SeqCst);
                 });
             }
             v
         }
         None => {
-            // First sighting (startup / newly added): one synchronous stat so
-            // the answer is correct immediately.
             let v = path.is_dir();
-            map.lock().unwrap().insert(path.to_path_buf(), (v, Instant::now()));
+            map.lock().unwrap().insert(path.to_owned(), v, Instant::now());
             v
         }
     }
@@ -557,7 +563,7 @@ thread_local! {
     /// Cache of directory listings for Column view, so it isn't re-read from
     /// disk on every frame: dir → (listing, stale). A stale listing is still
     /// shown while a background read refreshes it (no empty-column flash).
-    static COL_ENTRIES: RefCell<HashMap<PathBuf, (Vec<Entry>, bool)>> = RefCell::new(HashMap::new());
+    pub(crate) static COL_ENTRIES: RefCell<Lru<PathBuf, (Vec<Entry>, bool)>> = RefCell::new(Lru::new(COL_CACHE_CAP));
     /// Folders with a background column read in flight (one read per folder).
     static COL_PENDING: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// In-flight folders that changed again mid-read: their result is stored
@@ -573,7 +579,7 @@ const COL_CACHE_CAP: usize = 64;
 /// refresh or the watcher, kicks off one background read for that folder and
 /// repaints when it lands. Meanwhile the old listing (or an empty column) shows.
 pub(crate) fn column_entries(dir: &Path, cx: &Context<Folio>) -> Vec<Entry> {
-    let (hit, stale) = COL_ENTRIES.with(|c| match c.borrow().get(dir) {
+    let (hit, stale) = COL_ENTRIES.with(|c| match c.borrow_mut().get(dir) {
         Some((v, stale)) => (Some(v.clone()), *stale),
         None => (None, true),
     });
@@ -601,31 +607,21 @@ pub(crate) fn column_entries(dir: &Path, cx: &Context<Folio>) -> Vec<Entry> {
 
 pub(crate) fn resort_column_cache(folders_first: bool) {
     COL_ENTRIES.with(|cache| {
-        for (entries, _) in cache.borrow_mut().values_mut() {
+        for ((entries, _), _) in cache.borrow_mut().map.values_mut() {
             sort_entries(entries, SortKey::None, true, folders_first);
         }
     });
 }
 
-fn store_column_listing(dir: PathBuf, v: Vec<Entry>, stale: bool) {
-    COL_ENTRIES.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= COL_CACHE_CAP && !c.contains_key(&dir) {
-            // Shed stale listings first; if that's not enough, start over.
-            c.retain(|_, (_, s)| !*s);
-            if c.len() >= COL_CACHE_CAP {
-                c.clear();
-            }
-        }
-        c.insert(dir, (v, stale));
-    });
+pub(crate) fn store_column_listing(dir: PathBuf, v: Vec<Entry>, stale: bool) {
+    COL_ENTRIES.with(|c| c.borrow_mut().insert(dir, (v, stale)));
 }
 
 /// Mark every cached column listing stale: each is re-read in the background
 /// the next time it's shown, and keeps showing until then.
 pub(crate) fn clear_column_cache() {
     COL_ENTRIES.with(|c| {
-        for (_, s) in c.borrow_mut().values_mut() {
+        for ((_, s), _) in c.borrow_mut().map.values_mut() {
             *s = true;
         }
     });
@@ -635,7 +631,7 @@ pub(crate) fn clear_column_cache() {
 /// Mark one folder's cached column listing stale so the next frame re-reads it.
 pub(crate) fn forget_column_listing(dir: &Path) {
     COL_ENTRIES.with(|c| {
-        if let Some((_, s)) = c.borrow_mut().get_mut(dir) {
+        if let Some(((_, s), _)) = c.borrow_mut().map.get_mut(dir) {
             *s = true;
         }
     });
