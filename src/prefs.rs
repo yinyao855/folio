@@ -71,6 +71,16 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    /// Space toggles the window's Inspector. Give an empty Inspector a section when opening it.
+    pub(crate) fn toggle_inspector(&mut self, closed: &mut bool) {
+        if self.preview || self.info {
+            *closed = !*closed;
+        } else {
+            *closed = false;
+            self.preview = true;
+        }
+    }
+
     const DEFAULT: Self = Self {
         language: Language::System,
         preview: false,

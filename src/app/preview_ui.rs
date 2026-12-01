@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, div, FontWeight, HighlightStyle, ImageSource,
-    img, MouseButton, MouseDownEvent, ObjectFit, point, prelude::*, px, rgb, rgba, ScrollHandle,
+    img, MouseButton, MouseDownEvent, ObjectFit, point, prelude::*, px, relative, rgb, rgba, ScrollHandle,
     StyledText, uniform_list, UniformListScrollHandle,
 };
 
@@ -16,10 +16,10 @@ use crate::macos::{icon_element_sized, ns_view_ptr};
 use crate::model::{items_label, path_label, RENAME_ERR_COLOR, ViewMode};
 use crate::prefs::{apply_prefs, prefs};
 use crate::preview::{
-    media_hide,
+    format_duration, MediaAction, MediaPlayback, MediaState,
     build_preview, build_preview_content, cache_pdf_page, cache_preview, cached_pdf_meta,
     cached_pdf_page, cached_preview, gather_info, img_el, insert_pdf_page, lookup_info, MediaField,
-    lookup_pdf_count, lookup_pdf_page, lookup_preview, media_kind, media_show, PDF_COUNT_CACHE,
+    lookup_pdf_count, lookup_pdf_page, lookup_preview, media_kind, PDF_COUNT_CACHE,
     PDF_INFLIGHT, PDF_META, pdf_meta, PDF_VIEW_W, pdf_width_bucket, PdfMeta, PREVIEW_CACHE,
     preview_frame, preview_note, PREVIEW_PENDING, preview_placeholder, preview_stamp,
     PREVIEW_W_DEFAULT, PreviewContent, remote_preview_temp, render_md_block, render_pdf_page,
@@ -258,21 +258,24 @@ impl Folio {
         .detach();
     }
 
-    /// Space: show / hide the preview pane (persisted), loading the focused
-    /// item's preview when it opens.
-    pub(super) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        let mut np = prefs();
-        np.preview = self.inspector_closed || !np.preview;
-        self.inspector_closed = false;
-        let on = np.preview;
-        apply_prefs(np, cx);
-        if on {
-            let pane = self.active_pane;
-            if let Some(p) = self.tab(pane).anchor.clone() {
-                if self.tab(pane).remote.is_none() {
-                    self.request_preview(p, cx);
-                }
-            }
+    pub(super) fn media_hide(&mut self) {
+        self.media_scrub = None;
+        self.media_updates = None;
+        self.media = None;
+    }
+
+    pub(super) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        let mut p = prefs();
+        let had_preview = p.preview;
+        p.toggle_inspector(&mut self.inspector_closed);
+        if p.preview != had_preview {
+            apply_prefs(p, cx);
+        }
+        if self.inspector_closed {
+            self.media_hide();
+        } else if let Some(path) = self.active_tab_opt().filter(|t| t.remote.is_none()).and_then(|t| t.anchor.clone()) {
+            self.request_preview(path.clone(), cx);
+            self.ensure_info(path, cx);
         }
         cx.notify();
     }
@@ -325,7 +328,7 @@ impl Folio {
                 .hover(|d| d.bg(rgb(t.hover))).tooltip(crate::ui_widgets::tip(i18n::s().close_inspector))
                 .child("×").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.inspector_closed = true;
-                    media_hide();
+                    this.media_hide();
                     cx.notify();
                 })))
             .into_any_element()
@@ -333,7 +336,7 @@ impl Folio {
 
     /// The preview itself, filling its container: the built content for
     /// `sel`, or the previous preview (dimmed) / a spinner while it loads.
-    fn render_preview_body(&self, sel: &Path, cx: &Context<Self>) -> AnyElement {
+    fn render_preview_body(&self, pane: usize, sel: &Path, cx: &Context<Self>) -> AnyElement {
         let t = theme();
         let p = prefs();
         // Local PDFs: every page in a continuous, zoomable scroll.
@@ -361,7 +364,7 @@ impl Folio {
         };
         let spinner = loading.is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(120));
         let body = match content {
-            Some(c) => self.render_preview_content(sel, &c),
+            Some(c) => self.render_preview_content(sel, &c, pane == self.active_pane && !stale, cx),
             None if loading.is_some() => div().into_any_element(),
             None => preview_placeholder(sel, i18n::s().no_preview),
         };
@@ -398,7 +401,7 @@ impl Folio {
             .into_any_element()
     }
 
-    fn render_preview_content(&self, sel: &Path, content: &Arc<PreviewContent>) -> AnyElement {
+    fn render_preview_content(&self, sel: &Path, content: &Arc<PreviewContent>, active: bool, cx: &Context<Self>) -> AnyElement {
         let t = theme();
         match &**content {
             PreviewContent::Image(handle) => {
@@ -564,33 +567,19 @@ impl Folio {
                     .into_any_element()
             }
             PreviewContent::Media { poster, video, playable, details } => {
-                let live = *playable && self.media_target().as_deref() == Some(sel);
-                let (path, video) = (sel.to_path_buf(), *video);
-                // The slot the native player is positioned over each frame.
-                let slot = div()
-                    .relative()
-                    .rounded_md()
-                    .overflow_hidden()
-                    .bg(rgb(0x000000))
-                    .when(video, |d| d.flex_1().min_h(px(120.0)))
-                    .when(!video, |d| d.flex_none().h(px(46.0)))
-                    .when_some(poster.clone().filter(|_| video), |d, p| d.child(img_el(p)))
-                    .when(live, |d| {
-                        d.child(
-                            gpui::canvas(
-                                move |b, window, _| {
-                                    if let Some(v) = ns_view_ptr(window) {
-                                        let o = b.origin;
-                                        let sz = b.size;
-                                        media_show(v, &path, video, (f32::from(o.x), f32::from(o.y), f32::from(sz.width), f32::from(sz.height)));
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .size_full(),
-                        )
-                    });
+                let live = active && *playable && self.media_target() == Some(sel);
+                let slot = if *video {
+                    div().relative().w_full().flex_1().min_h_0().rounded_md().overflow_hidden().bg(rgb(0x000000))
+                        .when_some(poster.clone(), |d, p| {
+                            d.child(img(ImageSource::Render(p)).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
+                        })
+                } else {
+                    div().flex_1().min_h_0().flex().items_center().justify_center().child(match poster.clone() {
+                        Some(p) => div().size_full().max_w(px(320.0)).max_h(px(320.0))
+                            .child(img(ImageSource::Render(p)).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
+                        None => icon_element_sized(sel, false, 128.0),
+                    })
+                };
                 let rows = div().flex_none().flex().flex_col().gap_0p5().text_xs().children(details.iter().map(|(field, value)| {
                     div()
                         .flex()
@@ -599,24 +588,135 @@ impl Folio {
                         .child(div().flex_1().min_w_0().truncate().text_color(rgb(t.text)).child(if *field == MediaField::Channels { i18n::fmt_channels(value) } else { value.clone() }))
                 }));
                 let note = (!*playable).then(|| preview_note(i18n::s().media_unplayable));
-                let mut col = div().flex_1().min_h_0().flex().flex_col().gap_3();
-                if !video {
-                    // Audio: artwork (or the icon) above the player bar.
-                    col = col.child(
-                        div().flex_1().min_h_0().flex().items_center().justify_center().child(match poster.clone() {
-                            Some(p) => div().size_full().max_w(px(320.0)).max_h(px(320.0)).child(img(ImageSource::Render(p)).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
-                            None => icon_element_sized(sel, false, 128.0),
-                        }),
-                    );
+                let mut col = div().flex_1().min_h_0().flex().flex_col().gap_3().child(slot);
+                if live {
+                    let path = sel.to_owned();
+                    let video = *video;
+                    let owner = cx.weak_entity();
+                    col = col.child(self.render_media_controls(sel, video, cx))
+                        .on_children_prepainted(move |children, window, cx| {
+                            // The slot and controls are the first two children, in window coordinates.
+                            let clip = window.content_mask().bounds;
+                            let slot = children[0].intersect(&clip);
+                            let bar = children[1].intersect(&clip);
+                            let _ = owner.update(cx, |this, cx| {
+                                if slot.is_empty() && bar.is_empty() {
+                                    this.media_hide();
+                                    return;
+                                }
+                                if this.media.as_ref().is_none_or(|m| m.path != path) {
+                                    this.media = MediaPlayback::new(&path, video);
+                                    this.update_media_timer(cx);
+                                    if this.media.is_some() {
+                                        window.request_animation_frame();
+                                    }
+                                }
+                                if video {
+                                    if let (Some(media), Some(ptr)) = (&mut this.media, ns_view_ptr(window)) {
+                                        // SAFETY: GPUI owns this NSView for the lifetime of the window.
+                                        media.show_video(unsafe { &*ptr.cast::<objc2_app_kit::NSView>() }, slot);
+                                    }
+                                }
+                            });
+                        });
                 }
-                col.child(slot).children(note).child(rows).into_any_element()
+                col.children(note).child(rows).into_any_element()
             }
             PreviewContent::Nothing => preview_placeholder(sel, i18n::s().no_preview),
         }
     }
 
+    fn render_media_controls(&self, path: &Path, video: bool, cx: &Context<Self>) -> gpui::Div {
+        let t = theme();
+        let strings = i18n::s();
+        let state = self.media.as_ref().filter(|m| m.path == path).map(|m| m.state)
+            .unwrap_or(MediaState { muted: video, playing: video, ..Default::default() });
+        let button = |id: &'static str, icon: &'static str, label: &'static str, action, highlighted| {
+            let path = path.to_owned();
+            div().id(id).flex_none().size(px(26.0)).flex().items_center().justify_center()
+                .rounded_md().cursor_pointer().text_color(rgb(t.text))
+                .when(highlighted, |d| d.bg(Theme::alpha(t.accent, 0x28)))
+                .hover(|d| d.bg(rgb(t.hover))).tooltip(crate::ui_widgets::tip(label)).child(icon)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(media) = this.media.as_mut().filter(|m| m.path == path) {
+                        media.act(action);
+                        this.update_media_timer(cx);
+                        cx.notify();
+                    }
+                }))
+        };
+        let time = |label: String| {
+            div().flex_none().whitespace_nowrap().font_family("Menlo").text_xs().text_color(rgb(t.text_dim)).child(label)
+        };
+        let ratio = state.duration_secs.map_or(0.0, |d| (state.current_secs / d).clamp(0.0, 1.0) as f32);
+        let track = div().relative().w_full().h(px(4.0)).rounded_full().bg(rgb(t.border_strong))
+            .child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(t.accent)))
+            .when(state.duration_secs.is_some(), |d| d.child(
+                div().absolute().left(relative(ratio)).ml(px(-4.0)).top(px(-2.0))
+                    .size(px(8.0)).rounded_full().bg(rgb(t.accent)),
+            ));
+
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(None));
+        let measured = bounds.clone();
+        let scrubber = div().flex_1().min_w_0().h_full().flex().items_center().child(track)
+            .on_children_prepainted(move |children, _, _| measured.set(children.first().copied()))
+            .when(state.duration_secs.is_some(), |d| d.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.media_scrub = bounds.get();
+                    this.scrub_media(ev.position.x, cx);
+                    cx.stop_propagation();
+                })));
+
+        div().w_full().flex_none().h(px(44.0)).flex().items_center().px_3().gap_2().rounded_md().bg(rgb(t.surface))
+            .child(button("media-play", if state.playing { "⏸" } else { "▶" },
+                if state.playing { strings.pause_media } else { strings.play_media }, MediaAction::PlayPause, false))
+            .child(time(format_duration(state.current_secs)))
+            .child(scrubber)
+            .child(time(state.duration_secs.map(format_duration).unwrap_or_else(|| "--:--".into())))
+            .child(button("media-mute", if state.muted { "🔇" } else { "🔊" },
+                if state.muted { strings.unmute_media } else { strings.mute_media }, MediaAction::ToggleMute, state.muted))
+    }
+
+    pub(super) fn scrub_media(&mut self, x: gpui::Pixels, cx: &mut Context<Self>) {
+        let (Some(bounds), Some(media)) = (self.media_scrub, &mut self.media) else { return };
+        if bounds.size.width > px(0.0) {
+            let ratio = f64::from((x - bounds.origin.x) / bounds.size.width);
+            if let Some(target) = media.state.scrub_target(ratio) {
+                media.act(MediaAction::Seek(target));
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_media_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.media.as_ref().is_some_and(MediaPlayback::needs_updates) {
+            self.media_updates = None;
+        } else if self.media_updates.is_none() {
+            self.media_updates = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(175)).await;
+                    let active = this.update(cx, |this, cx| {
+                        let Some(media) = &mut this.media else { return false };
+                        if media.sync() {
+                            cx.notify();
+                        }
+                        if media.needs_updates() {
+                            return true;
+                        }
+                        this.media_updates = None;
+                        false
+                    });
+                    if !matches!(active, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
     /// AppKit subviews draw above GPUI. Only attach them to an unobstructed local preview.
-    pub(super) fn media_target(&self) -> Option<PathBuf> {
+    pub(super) fn media_target(&self) -> Option<&Path> {
         let overlay = self.fda_prompt
             || self.context_menu.is_some()
             || self.palette_open
@@ -638,7 +738,7 @@ impl Folio {
         if !prefs().preview || overlay || tab.settings || tab.remote.is_some() || tab.view == ViewMode::Gallery {
             return None;
         }
-        tab.anchor.as_deref().filter(|p| media_kind(p).is_some()).map(Path::to_owned)
+        tab.anchor.as_deref().filter(|p| media_kind(p).is_some())
     }
 
     // ----- PDF continuous view -----
@@ -854,7 +954,7 @@ impl Folio {
     }
 
     /// Header + preview + (optional) info, filling the given container.
-    pub(super) fn render_preview_stack(&self, sel: &Path, show_preview: bool, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn render_preview_stack(&self, pane: usize, sel: &Path, show_preview: bool, cx: &Context<Self>) -> gpui::Div {
         let p = prefs();
         let mut stack = div()
             .flex_1()
@@ -866,7 +966,7 @@ impl Folio {
         if show_preview {
             stack = stack
                 .child(settings_title(i18n::s().preview))
-                .child(self.render_preview_body(sel, cx));
+                .child(self.render_preview_body(pane, sel, cx));
         }
         if p.info {
             stack = stack.child(
@@ -947,7 +1047,7 @@ impl Folio {
                 .bg(rgb(t.sidebar))
                 .border_l_1()
                 .border_color(rgb(t.border))
-                .child(self.render_preview_stack(&sel, show_preview, cx))
+                .child(self.render_preview_stack(self.active_pane, &sel, show_preview, cx))
                 // Resize grip along the left edge.
                 .child(
                     div()

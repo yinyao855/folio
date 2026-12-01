@@ -1290,7 +1290,7 @@ impl Folio {
                         .flex_col()
                         .p_4()
                         .bg(rgb(t.sidebar))
-                        .child(self.render_preview_stack(file, true, cx))
+                        .child(self.render_preview_stack(pane, file, true, cx))
                         .into_any_element(),
                 );
             }

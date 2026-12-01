@@ -445,7 +445,7 @@ impl Folio {
             self.preview_for = None;
             self.preview_last = None;
             self.preview_loading = None;
-            crate::preview::media_hide();
+            self.media_hide();
         } else if was_active {
             // A hidden tab may have missed the result of its directory load.
             let visible = pane.min(self.panes.len() - 1);
@@ -721,7 +721,6 @@ impl Folio {
         if self.marquee_click_suppressed() {
             return;
         }
-        self.inspector_closed = false;
         self.active_pane = pane;
         let mods = ev.modifiers();
         if mods.platform {
@@ -1143,7 +1142,6 @@ impl Folio {
         ev: &ClickEvent,
         cx: &mut Context<Self>,
     ) {
-        self.inspector_closed = false;
         self.active_pane = pane;
         let mods = ev.modifiers();
         // Cmd-click: toggle this item in a multi-selection without navigating or

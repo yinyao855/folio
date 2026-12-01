@@ -38,6 +38,114 @@ use crate::templates::{
 use crate::ui_widgets::{entry_opacity, is_hidden_name};
 
 #[test]
+fn space_toggles_inspector_and_preserves_enabled_sections() {
+    for (preview, info) in [(true, true), (true, false), (false, true)] {
+        let mut prefs = Prefs { preview, info, ..Prefs::default() };
+        let mut closed = false;
+        prefs.toggle_inspector(&mut closed);
+        assert!(closed);
+        assert_eq!((prefs.preview, prefs.info), (preview, info));
+        prefs.toggle_inspector(&mut closed);
+        assert!(!closed);
+        assert_eq!((prefs.preview, prefs.info), (preview, info));
+    }
+}
+
+#[test]
+fn space_enables_preview_when_inspector_has_no_sections() {
+    for mut closed in [false, true] {
+        let mut prefs = Prefs { preview: false, info: false, ..Prefs::default() };
+        prefs.toggle_inspector(&mut closed);
+        assert!(!closed);
+        assert!(prefs.preview);
+        assert!(!prefs.info);
+        prefs.toggle_inspector(&mut closed);
+        assert!(closed && prefs.preview);
+    }
+}
+
+#[test]
+fn cmtime_matches_coremedia_layout_and_converts_numeric_times() {
+    use crate::preview::CMTime;
+    use objc2::Encode;
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(CMTime::ENCODING.to_string(), "{?=qiIq}");
+    assert_eq!((size_of::<CMTime>(), align_of::<CMTime>()), (24, 4));
+    assert_eq!([offset_of!(CMTime, value), offset_of!(CMTime, timescale),
+        offset_of!(CMTime, flags), offset_of!(CMTime, epoch)], [0, 8, 12, 16]);
+
+    let t = CMTime { value: 5, timescale: 2, flags: 1, epoch: 0 };
+    assert_eq!(t.duration_secs(), Some(2.5));
+    assert_eq!(CMTime { flags: 3, ..t }.seconds(), Some(2.5)); // valid and rounded
+    assert_eq!(CMTime { value: 0, ..t }.duration_secs(), None);
+    let negative = CMTime { value: -1, ..t };
+    assert_eq!(negative.duration_secs(), None);
+    assert_eq!(negative.position_secs(None), 0.0);
+    assert_eq!(t.position_secs(Some(2.0)), 2.0);
+    assert_eq!(t.position_secs(None), 2.5);
+    for invalid in [
+        CMTime { flags: 0, ..t }, CMTime { flags: 1 | 16, ..t },
+        CMTime { flags: 1 | 4, ..t }, CMTime { flags: 1 | 8, ..t },
+        CMTime { timescale: 0, ..t }, CMTime { timescale: -1, ..t },
+    ] {
+        assert_eq!(invalid.duration_secs(), None);
+        assert_eq!(invalid.position_secs(Some(2.0)), 0.0);
+    }
+}
+
+#[test]
+fn seek_time_rounds_to_ticks_and_clamps_to_duration() {
+    use crate::preview::CMTime;
+
+    let seek = CMTime::seek_time(1.234, 8.5).unwrap();
+    assert_eq!((seek.value, seek.timescale, seek.flags, seek.epoch), (740, 600, 1, 0));
+    assert_eq!(CMTime::seek_time(-9.0, 8.5).unwrap().seconds(), Some(0.0));
+    assert_eq!(CMTime::seek_time(9.0, 8.5).unwrap().seconds(), Some(8.5));
+    assert!(CMTime::seek_time(9.0, 8.501).unwrap().seconds().unwrap() <= 8.501);
+    for duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(CMTime::seek_time(1.0, duration).is_none());
+    }
+    assert!(CMTime::seek_time(f64::NAN, 8.5).is_none());
+}
+
+#[test]
+fn media_scrub_targets_and_replay_threshold() {
+    use crate::preview::MediaState;
+
+    let empty = MediaState::default();
+    assert_eq!(empty.scrub_target(0.5), None);
+    assert!(!empty.near_end());
+    let state = MediaState { duration_secs: Some(20.0), ..empty };
+    for (ratio, seconds) in [(-0.5, 0.0), (0.0, 0.0), (0.4, 8.0), (1.0, 20.0), (1.25, 20.0)] {
+        assert_eq!(state.scrub_target(ratio), Some(seconds));
+    }
+    assert_eq!(state.scrub_target(f64::NAN), None);
+    for (seconds, replay) in [(0.0, false), (19.84, false), (19.85, true), (20.0, true)] {
+        assert_eq!(MediaState { current_secs: seconds, ..state }.near_end(), replay);
+    }
+}
+
+#[test]
+fn native_video_frame_ignores_jitter_and_tracks_moves_and_resizes() {
+    use crate::preview::media_frame_changed;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    let frame = rect(20.0, 40.0, 300.0, 160.0);
+    assert!(!media_frame_changed(frame, frame));
+    assert!(!media_frame_changed(frame, rect(20.001, 39.999, 300.001, 159.999)));
+    for changed in [
+        rect(21.0, 40.0, 300.0, 160.0),
+        rect(20.0, 39.0, 300.0, 160.0),
+        rect(20.0, 40.0, 301.0, 160.0),
+        rect(20.0, 40.0, 300.0, 159.0),
+    ] {
+        assert!(media_frame_changed(frame, changed));
+    }
+}
+
+#[test]
 fn hidden_entry_opacity_distinguishes_states() {
     assert!(is_hidden_name(".git"));
     assert!(is_hidden_name(".DS_Store"));

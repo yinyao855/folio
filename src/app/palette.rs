@@ -1084,13 +1084,12 @@ impl Folio {
                         return;
                     }
                 }
-                // Space shows / hides the preview pane (Strata-style);
-                // ⇧Space is system Quick Look.
+                // Space toggles the Inspector. ⇧Space opens system Quick Look.
                 if key == "space" {
                     if ks.modifiers.shift {
                         self.quick_look(pane);
                     } else {
-                        self.toggle_preview(cx);
+                        self.toggle_inspector(cx);
                     }
                     return;
                 }

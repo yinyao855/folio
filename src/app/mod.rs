@@ -49,7 +49,7 @@ use crate::prefs::{
     apply_prefs, prefs, PrefsGlobal, set_active_prefs, sort_key_from_name, sort_key_name,
     view_mode_from_key, view_mode_key,
 };
-use crate::preview::{MEDIA, media_hide, PREVIEW_W_DEFAULT, PreviewContent};
+use crate::preview::{MediaPlayback, PREVIEW_W_DEFAULT, PreviewContent};
 use crate::search::{FileIndex, VisitLog};
 use crate::settings::Settings;
 use crate::sftp::{ServerForm, set_active_sftp_servers, SftpServersGlobal};
@@ -161,7 +161,10 @@ pub(crate) struct Folio {
     /// State of the self-updater's banner. `None` = up to date / not checked /
     /// dismissed.
     update: Option<UpdateStatus>,
-    pub(crate) inspector_closed: bool,
+    inspector_closed: bool,
+    media: Option<MediaPlayback>,
+    media_updates: Option<Task<()>>,
+    media_scrub: Option<Bounds<gpui::Pixels>>,
     /// Current page of the inspector's PDF preview (0-based; reset on focus).
     preview_page: usize,
     /// Preview pipeline: newest request id (older results are dropped), the
@@ -609,6 +612,9 @@ impl Folio {
             server_history: read_string_list("servers.txt"),
             update: None,
             inspector_closed: false,
+            media: None,
+            media_updates: None,
+            media_scrub: None,
             preview_page: 0,
             preview_req: 0,
             preview_loading: None,
@@ -1428,12 +1434,10 @@ impl Render for Folio {
                 }
             }
         }
-        // The native media player shows only while its file is previewed and
-        // nothing gpui-drawn needs to sit on top of it.
-        let target = self.media_target();
-        let showing = MEDIA.with(|m| m.borrow().as_ref().and_then(|mv| mv.path.clone()));
-        if showing.is_some() && showing != target {
-            media_hide();
+        if let Some(media) = &self.media {
+            if self.media_target() != Some(media.path.as_path()) {
+                self.media_hide();
+            }
         }
         // Keep the folder watcher on whatever is now on screen.
         self.sync_watches();
@@ -1529,6 +1533,13 @@ impl Render for Folio {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.media_scrub.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.scrub_media(ev.position.x, cx);
+                        return;
+                    }
+                    this.media_scrub = None;
+                }
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 this.update_resize(x, cx);
@@ -1545,6 +1556,7 @@ impl Render for Folio {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     clear_drag_flags();
+                    this.media_scrub = None;
                     this.drag_candidate = None;
                     this.end_resize();
                     this.end_scroll_drag(cx);

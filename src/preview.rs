@@ -10,7 +10,9 @@ use gpui::{
     AnyElement, div, FontWeight, HighlightStyle, ImageSource, img, prelude::*, px, RenderImage,
     rgb, SharedString, StyledText,
 };
-use objc2::{AllocAnyThread, MainThreadOnly};
+use objc2::{rc::Retained, AllocAnyThread, Encode, Encoding, MainThreadMarker, MainThreadOnly};
+use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemStatus};
+use objc2_av_kit::{AVPlayerView, AVPlayerViewControlsStyle};
 use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSPDFImageRep};
 use objc2_foundation::{NSData, NSString, NSURL};
 
@@ -893,14 +895,7 @@ pub(crate) fn img_el(handle: Arc<RenderImage>) -> AnyElement {
     img(ImageSource::Render(handle)).size_full().into_any_element()
 }
 
-// ----- media playback: a native AVPlayerView over the preview pane ---------
-//
-// Video and audio play in AVKit's own player view (standard macOS controls:
-// play/pause, scrubber, volume, AirPlay). It's an NSView added on top of
-// gpui's content view and positioned each frame over the preview's media
-// placeholder; it's hidden whenever the preview isn't showing that file or
-// a gpui overlay (menu, palette, dialog) is open, since a native view always
-// draws above gpui's content.
+// ----- media previews and playback -----
 
 const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "avi", "mkv", "webm", "3gp", "mts"];
 const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "caf", "opus", "m4b", "alac"];
@@ -1045,79 +1040,208 @@ pub(crate) fn format_duration(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// The live native player: the file it's showing and the AppKit objects.
-pub(crate) struct MediaView {
-    pub(crate) path: Option<PathBuf>,
-    view: objc2::rc::Retained<objc2_av_kit::AVPlayerView>,
+/// CoreMedia's anonymous C struct. CMTime.h wraps it in `#pragma pack(push, 4)`.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+pub(crate) struct CMTime {
+    pub(crate) value: i64,
+    pub(crate) timescale: i32,
+    pub(crate) flags: u32,
+    pub(crate) epoch: i64,
 }
 
-thread_local! {
-    pub(crate) static MEDIA: RefCell<Option<MediaView>> = const { RefCell::new(None) };
+// SAFETY: repr(C) and the four encodings match CMTime.h in field order and signedness.
+unsafe impl Encode for CMTime {
+    const ENCODING: Encoding =
+        Encoding::Struct("?", &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING]);
 }
 
-/// Show the native player for `path` over `rect` (window coords, top-left
-/// origin), creating it or switching files as needed. Video starts playing
-/// muted (unmute from the controls); audio waits for a click.
-pub(crate) fn media_show(view_ptr: *mut std::ffi::c_void, path: &Path, video: bool, rect: (f32, f32, f32, f32)) {
-    use objc2_app_kit::NSView;
-    use objc2_av_foundation::AVPlayer;
-    use objc2_av_kit::{AVPlayerView, AVPlayerViewControlsStyle};
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
-    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
-    if view_ptr.is_null() {
-        return;
+impl CMTime {
+    pub(crate) fn seconds(self) -> Option<f64> {
+        const VALID: u32 = 1;
+        const IMPLIED_VALUE: u32 = 4 | 8 | 16; // +/- infinity or indefinite
+        (self.flags & (VALID | IMPLIED_VALUE) == VALID && self.timescale > 0)
+            .then(|| self.value as f64 / f64::from(self.timescale))
     }
-    // SAFETY: gpui's content view, alive on the main thread.
-    let parent: &NSView = unsafe { &*(view_ptr as *const NSView) };
-    let (x, y, w, h) = (rect.0 as f64, rect.1 as f64, rect.2.max(1.0) as f64, rect.3.max(1.0) as f64);
-    let y = if parent.isFlipped() { y } else { parent.bounds().size.height - y - h };
-    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-    MEDIA.with(|m| {
-        let mut m = m.borrow_mut();
-        let mv = m.get_or_insert_with(|| {
-            let view = unsafe { AVPlayerView::initWithFrame(AVPlayerView::alloc(mtm), frame) };
-            unsafe {
-                view.setControlsStyle(AVPlayerViewControlsStyle::Inline);
-            }
-            parent.addSubview(&view);
-            MediaView { path: None, view }
-        });
-        if mv.path.as_deref() != Some(path) {
-            let Some(s) = path.to_str() else { return };
-            let url = NSURL::fileURLWithPath(&NSString::from_str(s));
-            unsafe {
-                if let Some(old) = mv.view.player() {
-                    old.pause();
-                }
-                let player = AVPlayer::playerWithURL(&url, mtm);
-                if video {
-                    player.setMuted(true);
-                    player.play();
-                }
-                mv.view.setPlayer(Some(&player));
-            }
-            mv.path = Some(path.to_path_buf());
+
+    pub(crate) fn duration_secs(self) -> Option<f64> {
+        self.seconds().filter(|d| *d > 0.0)
+    }
+
+    pub(crate) fn position_secs(self, duration: Option<f64>) -> f64 {
+        self.seconds().unwrap_or(0.0).clamp(0.0, duration.unwrap_or(f64::MAX))
+    }
+
+    pub(crate) fn seek_time(seconds: f64, duration: f64) -> Option<Self> {
+        if !seconds.is_finite() || !duration.is_finite() || duration <= 0.0 {
+            return None;
         }
-        mv.view.setFrame(frame);
-        mv.view.setHidden(false);
-    });
+        const TIMESCALE: i32 = 600;
+        let scale = f64::from(TIMESCALE);
+        let ticks = (seconds.clamp(0.0, duration) * scale).round();
+        Some(Self {
+            value: ticks.min((duration * scale).floor()) as i64,
+            timescale: TIMESCALE,
+            flags: 1,
+            epoch: 0,
+        })
+    }
 }
 
-/// Stop and hide the native player (no-op when there isn't one).
-pub(crate) fn media_hide() {
-    MEDIA.with(|m| {
-        if let Some(mv) = m.borrow_mut().as_mut() {
-            if mv.path.take().is_some() {
-                unsafe {
-                    if let Some(p) = mv.view.player() {
-                        p.pause();
-                    }
-                    mv.view.setPlayer(None);
-                }
+#[derive(Clone, Copy)]
+pub(crate) enum MediaAction {
+    PlayPause,
+    ToggleMute,
+    Seek(f64),
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct MediaState {
+    pub(crate) playing: bool,
+    pub(crate) muted: bool,
+    pub(crate) current_secs: f64,
+    pub(crate) duration_secs: Option<f64>,
+}
+
+impl MediaState {
+    pub(crate) fn scrub_target(self, ratio: f64) -> Option<f64> {
+        self.duration_secs.filter(|_| ratio.is_finite()).map(|d| ratio.clamp(0.0, 1.0) * d)
+    }
+
+    pub(crate) fn near_end(self) -> bool {
+        self.duration_secs.is_some_and(|d| d > 0.0 && self.current_secs >= d - 0.15)
+    }
+}
+
+/// Owned by the Inspector. Only video installs a native view above GPUI.
+pub(crate) struct MediaPlayback {
+    pub(crate) path: PathBuf,
+    player: Retained<AVPlayer>,
+    view: Option<Retained<AVPlayerView>>,
+    pub(crate) state: MediaState,
+}
+
+impl MediaPlayback {
+    pub(crate) fn new(path: &Path, video: bool) -> Option<Self> {
+        let url = NSURL::from_file_path(path)?;
+        let mtm = MainThreadMarker::new()?;
+        let player = unsafe { AVPlayer::playerWithURL(&url, mtm) };
+        if video {
+            unsafe {
+                player.setMuted(true);
+                player.play();
             }
-            mv.view.setHidden(true);
         }
-    });
+        let mut media = Self { path: path.to_owned(), player, view: None, state: MediaState::default() };
+        media.sync();
+        Some(media)
+    }
+
+    pub(crate) fn sync(&mut self) -> bool {
+        let state = unsafe {
+            let item = self.player.currentItem();
+            let duration_secs = item.as_ref().and_then(|item| {
+                let duration: CMTime = objc2::msg_send![item, duration];
+                duration.duration_secs()
+            });
+            let current: CMTime = objc2::msg_send![&*self.player, currentTime];
+            MediaState {
+                playing: item.is_some() && self.player.rate() != 0.0,
+                muted: self.player.isMuted(),
+                current_secs: current.position_secs(duration_secs),
+                duration_secs,
+            }
+        };
+        let changed = self.state != state;
+        self.state = state;
+        changed
+    }
+
+    pub(crate) fn needs_updates(&self) -> bool {
+        self.state.playing || (self.state.duration_secs.is_none() && unsafe {
+            self.player.currentItem().is_some_and(|item| item.status() != AVPlayerItemStatus::Failed)
+        })
+    }
+
+    fn seek(&mut self, seconds: f64) {
+        let Some(duration) = self.state.duration_secs else { return };
+        let Some(time) = CMTime::seek_time(seconds, duration) else { return };
+        let _: () = unsafe { objc2::msg_send![&*self.player, seekToTime: time] };
+        self.state.current_secs = seconds.clamp(0.0, duration);
+    }
+
+    pub(crate) fn act(&mut self, action: MediaAction) {
+        match action {
+            MediaAction::Seek(seconds) => self.seek(seconds),
+            MediaAction::ToggleMute => unsafe {
+                self.player.setMuted(!self.player.isMuted());
+                self.state.muted = self.player.isMuted();
+            },
+            MediaAction::PlayPause => unsafe {
+                self.sync(); // The item may have finished since the last timer tick.
+                if self.state.playing {
+                    self.player.pause();
+                } else {
+                    if self.player.currentItem().is_none() {
+                        let Some(url) = NSURL::from_file_path(&self.path) else { return };
+                        let item = AVPlayerItem::playerItemWithURL(&url, self.player.mtm());
+                        self.player.replaceCurrentItemWithPlayerItem(Some(&item));
+                    } else if self.state.near_end() {
+                        self.seek(0.0);
+                    }
+                    self.player.play();
+                }
+                self.sync();
+            },
+        }
+    }
+
+    pub(crate) fn show_video(&mut self, parent: &objc2_app_kit::NSView, bounds: gpui::Bounds<gpui::Pixels>) {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        if bounds.is_empty() {
+            if let Some(view) = self.view.take() {
+                view.removeFromSuperview();
+            }
+            return;
+        }
+        let x = f64::from(bounds.origin.x);
+        let y = f64::from(bounds.origin.y);
+        let w = f64::from(bounds.size.width);
+        let h = f64::from(bounds.size.height);
+        let y = if parent.isFlipped() { y } else { parent.bounds().size.height - y - h };
+        let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+
+        if let Some(view) = &self.view {
+            if media_frame_changed(view.frame(), frame) {
+                view.setFrame(frame);
+            }
+            return;
+        }
+        unsafe {
+            let view = AVPlayerView::initWithFrame(AVPlayerView::alloc(parent.mtm()), frame);
+            view.setControlsStyle(AVPlayerViewControlsStyle::None);
+            view.setPlayer(Some(&self.player));
+            parent.addSubview(&view);
+            self.view = Some(view);
+        }
+    }
+}
+
+impl Drop for MediaPlayback {
+    fn drop(&mut self) {
+        unsafe { self.player.pause() };
+        if let Some(view) = &self.view {
+            view.removeFromSuperview();
+        }
+    }
+}
+
+pub(crate) fn media_frame_changed(old: objc2_foundation::NSRect, new: objc2_foundation::NSRect) -> bool {
+    const EPSILON: f64 = 0.01; // AppKit points
+    (old.origin.x - new.origin.x).abs() > EPSILON
+        || (old.origin.y - new.origin.y).abs() > EPSILON
+        || (old.size.width - new.size.width).abs() > EPSILON
+        || (old.size.height - new.size.height).abs() > EPSILON
 }
 
 /// A centered frame for image-like previews. Documents (PDF pages) get a
