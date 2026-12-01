@@ -1,12 +1,4 @@
 //! Folio — a fast, snappy file manager for macOS.
-//!
-//! Milestone 2: a left sidebar of shortcuts.
-//! - Recent: directories visited recently (tracked + persisted, most-recent first).
-//! - Bookmarks: user-pinned directories (the "+" pins the current folder).
-//! - Favorites: Applications, Pictures, Documents, Downloads.
-//! - Locations: Macintosh HD (/) and the current user's home directory.
-//! Clicking any item navigates the main listing. The active location is
-//! highlighted. State lives in ~/Library/Application Support/Folio/.
 
 mod app;
 mod config;
@@ -29,40 +21,25 @@ mod xml;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
 use gpui::{
     actions, App, Application, Bounds, KeyBinding, Menu, MenuItem, prelude::*, px, size,
     TitlebarOptions, WindowBounds, WindowOptions,
 };
-use objc2_app_kit::NSWorkspace;
-use objc2_foundation::NSString;
 
 use crate::app::Folio;
 use crate::config::{
-    home_dir, load_icon_bg, load_icon_pack, load_keymap, load_last_dir, load_menu_style,
+    load_icon_bg, load_icon_pack, load_keymap, load_last_dir, load_menu_style,
     load_prefs, load_theme, UpdateCheckGlobal,
 };
-use crate::fs_listing::{read_entries, read_entries_fast, SHOW_HIDDEN};
-use crate::fs_ops::is_pdf;
+use crate::fs_listing::SHOW_HIDDEN;
 use crate::keymap::{KeymapGlobal, set_active_keymap};
-use crate::macos::{
-    cloud_kind, discover_script_actions, ensure_base_icons, ensure_scripts_dir, icon_key,
-    icon_tiff, is_dataless, script_action_applies,
-};
-use crate::model::{CloudKind, SF_DATALESS};
 use crate::prefs::{PrefsGlobal, set_active_prefs};
-use crate::preview::{build_preview, remote_preview_temp, render_pdf_page};
-use crate::search::{FileIndex, FilterQuery, Frecency, IndexEntry, VisitLog};
 use crate::settings::open_settings;
 use crate::sftp::{
-    keychain_set_password, load_sftp_servers, parse_sftp_ls, set_active_sftp_servers, sftp_batch,
-    sftp_home, sftp_list, sftp_servers, SftpServer, SftpServersGlobal,
+    load_sftp_servers, set_active_sftp_servers, sftp_servers, SftpServersGlobal,
 };
 use crate::theme::{
     IconPackGlobal, MenuStyleGlobal, refresh_dock_icon, set_active_icon_bg, set_active_icon_pack,
@@ -148,331 +125,6 @@ pub(crate) fn refresh_app_menus(cx: &mut App) {
 }
 
 fn main() {
-    // Hidden benchmark mode: `folio --index-bench <query>` builds the ~/ index
-    // and runs a search, printing timings and the top hits, then exits.
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 3 && args[1] == "--index-bench" {
-        let t0 = std::time::Instant::now();
-        let index = FileIndex::build(home_dir());
-        eprintln!(
-            "index: {} entries built in {} ms",
-            index.entries.len(),
-            t0.elapsed().as_millis()
-        );
-        let t1 = std::time::Instant::now();
-        let hits = index.search(&args[2], 10, &VisitLog::load().frecency(&home_dir()));
-        eprintln!(
-            "search {:?}: {} hits in {} µs{}",
-            args[2],
-            hits.len(),
-            t1.elapsed().as_micros(),
-            if index.partial { " (partial index)" } else { "" }
-        );
-        for hit in hits {
-            eprintln!(
-                "  {} {:<28} {}",
-                if hit.is_dir { "DIR " } else { "file" },
-                hit.name,
-                hit.path.display()
-            );
-        }
-        return;
-    }
-    // Hidden check: `folio --pdf-bench <file> [page]` renders one PDF page
-    // through the inspector-pager pipeline and prints the result, then exits.
-    if args.len() >= 3 && args[1] == "--pdf-bench" {
-        let path = PathBuf::from(&args[2]);
-        let page: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let t0 = std::time::Instant::now();
-        match render_pdf_page(&path, page) {
-            Some((_, count)) => eprintln!(
-                "ok: rendered page {} of {} in {} ms",
-                page + 1,
-                count,
-                t0.elapsed().as_millis()
-            ),
-            None => eprintln!("failed to render {}", path.display()),
-        }
-        return;
-    }
-
-    // Scaffold + discover script actions, and test matching/execution.
-    // Parse a canned sftp `ls -l` block (arg 2 = file), or live-list a server.
-    if args.len() >= 2 && args[1] == "--sftp-parse-test" {
-        let sample = "drwxr-xr-x    5 1000     1000         4096 Jul 30 10:00 my folder\n\
-                      -rw-r--r--    1 1000     1000       123456 Jul 29 09:00 report.pdf\n\
-                      lrwxrwxrwx    1 1000     1000           11 Jan  1  2025 link -> target.txt\n\
-                      drwxr-xr-x    2 1000     1000         4096 Jul 30 10:00 .\n\
-                      drwxr-xr-x    9 1000     1000         4096 Jul 30 10:00 ..\n\
-                      sftp> ls -la /home/user";
-        for e in parse_sftp_ls(sample) {
-            eprintln!("  {:<14} dir={} size={}", e.name, e.is_dir, e.size);
-        }
-        return;
-    }
-    if args.len() >= 3 && args[1] == "--sftp-list" {
-        // --sftp-list <[user@]host[:port]> [path] [password]
-        let raw = args[2].clone();
-        let (user, hostport) = raw.split_once('@').map_or(("", raw.as_str()), |(u, h)| (u, h));
-        let (host, port) = hostport
-            .rsplit_once(':')
-            .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
-            .map(|(h, p)| (h.to_string(), p.parse().unwrap_or(0)))
-            .unwrap_or((hostport.to_string(), 0));
-        let password = args.get(4).cloned();
-        let srv = SftpServer {
-            name: host.clone(),
-            host,
-            user: user.to_string(),
-            port,
-            key: String::new(),
-            use_password: password.is_some(),
-            auto_reopen: false,
-        };
-        if let Some(pw) = &password {
-            keychain_set_password(&srv, pw);
-            eprintln!("(password mode: stored in Keychain, using expect+ControlMaster)");
-        }
-        let path = args.get(3).cloned().unwrap_or_else(|| ".".into());
-        match sftp_home(&srv, true) {
-            Ok(h) => eprintln!("home: {h}"),
-            Err(e) => eprintln!("home error: {e}"),
-        }
-        match sftp_list(&srv, &path, true) {
-            Ok(es) => {
-                eprintln!("{} entries:", es.len());
-                for e in es.iter().take(20) {
-                    eprintln!("  {:<30} dir={} size={}", e.name, e.is_dir, e.size);
-                }
-            }
-            Err(e) => eprintln!("list error: {e}"),
-        }
-        return;
-    }
-
-    if args.len() >= 4 && args[1] == "--sftp-preview-test" {
-        // --sftp-preview-test <[user@]host[:port]> <remote_path> [password]
-        // Exercises the remote-preview pipeline headlessly: fetch → QuickLook.
-        let raw = args[2].clone();
-        let (user, hostport) = raw.split_once('@').map_or(("", raw.as_str()), |(u, h)| (u, h));
-        let (host, port) = hostport
-            .rsplit_once(':')
-            .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
-            .map(|(h, p)| (h.to_string(), p.parse().unwrap_or(0)))
-            .unwrap_or((hostport.to_string(), 0));
-        let password = args.get(4).cloned();
-        let srv = SftpServer {
-            name: host.clone(),
-            host,
-            user: user.to_string(),
-            port,
-            key: String::new(),
-            use_password: password.is_some(),
-            auto_reopen: false,
-        };
-        if let Some(pw) = &password {
-            keychain_set_password(&srv, pw);
-        }
-        let remote = PathBuf::from(&args[3]);
-        let local = remote_preview_temp(&remote);
-        if let Some(parent) = local.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let r = remote.to_string_lossy().replace('"', "");
-        let l = local.to_string_lossy().replace('"', "");
-        eprintln!("fetching {r} -> {l}");
-        match sftp_batch(&srv, &format!("get \"{r}\" \"{l}\""), true) {
-            Ok(_) => {
-                let bytes = fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-                eprintln!("downloaded {bytes} bytes");
-                match build_preview(&local) {
-                    Some(img) => {
-                        let sz = img.size(0);
-                        eprintln!("build_preview OK: {}x{}", sz.width.0, sz.height.0);
-                    }
-                    None => eprintln!("build_preview FAILED"),
-                }
-                if is_pdf(&remote) {
-                    match render_pdf_page(&local, 0) {
-                        Some((img, count)) => {
-                            let sz = img.size(0);
-                            eprintln!("render_pdf_page OK: {}x{}, {count} page(s)", sz.width.0, sz.height.0);
-                        }
-                        None => eprintln!("render_pdf_page FAILED"),
-                    }
-                }
-            }
-            Err(e) => eprintln!("download error: {e}"),
-        }
-        return;
-    }
-
-    if args.len() >= 3 && args[1] == "--cloud-test" {
-        use std::os::macos::fs::MetadataExt;
-        let p = PathBuf::from(&args[2]);
-        match fs::metadata(&p) {
-            Ok(m) => {
-                let flags = m.st_flags();
-                eprintln!("st_flags = 0x{flags:08X}");
-                eprintln!("SF_DATALESS set = {}", flags & SF_DATALESS != 0);
-                eprintln!("is_dataless() = {}", is_dataless(&p));
-                eprintln!("cloud_kind = {:?}", cloud_kind(&p).map(|k| match k {
-                    CloudKind::ICloud => "iCloud",
-                    CloudKind::Provider => "Provider",
-                }));
-            }
-            Err(e) => eprintln!("stat error: {e}"),
-        }
-        return;
-    }
-
-    if args.len() >= 2 && args[1] == "--script-test" {
-        let dir = ensure_scripts_dir();
-        eprintln!("scripts dir: {:?}", dir);
-        let acts = discover_script_actions();
-        eprintln!("discovered {} action(s):", acts.len());
-        for a in &acts {
-            eprintln!(
-                "  {:<20} types={:?}  applies(png={}, folder={})",
-                a.name,
-                a.types,
-                script_action_applies(a, "photo.png", false),
-                script_action_applies(a, "MyFolder", true),
-            );
-        }
-        // Execute "Copy Path" (if present) on a sample path to confirm it runs.
-        if let Some(cp) = acts.iter().find(|a| a.name == "Copy Path") {
-            let out = Command::new(&cp.path)
-                .arg("/tmp/folio-script-test.txt")
-                .output();
-            eprintln!("ran Copy Path -> exit {:?}", out.map(|o| o.status.code()));
-        }
-        return;
-    }
-
-    // Parse a filter query and print the operators + a few match checks.
-    if args.len() >= 3 && args[1] == "--filter-test" {
-        let fq = FilterQuery::parse(&args[2]);
-        eprintln!("text={:?}", fq.text);
-        eprintln!("kinds={}", fq.kinds.len());
-        eprintln!("exts={:?}", fq.exts);
-        eprintln!("size={}", fq.size.is_some());
-        eprintln!("after={} before={}", fq.after.is_some(), fq.before.is_some());
-        eprintln!("content={:?}", fq.content);
-        // Match a few synthetic entries (name, is_dir, size, mtime=now).
-        let now = Some(SystemTime::now());
-        let cases: &[(&str, bool, u64)] = &[
-            ("report.pdf", false, 2_000_000),
-            ("photo.png", false, 500_000),
-            ("notes.txt", false, 1_000),
-            ("Projects", true, 0),
-            ("archive.zip", false, 50_000_000),
-        ];
-        for (n, d, s) in cases {
-            eprintln!("  {:>16}  match={}", n, fq.matches_entry(n, *d, *s, now));
-        }
-        return;
-    }
-
-    // Synthetic, disk-free validation of typo ranking.
-    if args.len() >= 2 && args[1] == "--typo-test" {
-        let root = PathBuf::from("/Users/example");
-        let mk = |p: &str, is_dir: bool| IndexEntry::new(&root, PathBuf::from(p), is_dir);
-        let index = FileIndex {
-            root: root.clone(),
-            partial: false,
-            entries: vec![
-                mk("/Users/example/Documents", true),
-                mk("/Users/example/Downloads", true),
-                mk("/Users/example/Music", true),
-                mk("/Users/example/go/pkg/mod/x/spec-example-documents", true),
-                mk("/Users/example/Documents/foo/DocumentSummaryInformation", false),
-                mk("/Users/example/Documents/report.docx", false),
-            ],
-        };
-        for q in ["documents", "dcouments", "documnets", "dwnloads", "musc"] {
-            let hits = index.search(q, 3, &Frecency::default());
-            eprintln!(
-                "{:?} -> {:?}",
-                q,
-                hits.iter().map(|h| h.name.clone()).collect::<Vec<_>>()
-            );
-        }
-        return;
-    }
-
-    // Hidden timing bench: `folio --dir-bench <path>` reports how long each
-    // load phase takes for a real folder.
-    if args.len() >= 3 && args[1] == "--dir-bench" {
-        let p = PathBuf::from(&args[2]);
-
-        let t = std::time::Instant::now();
-        let fast = read_entries_fast(&p);
-        eprintln!(
-            "read_entries_fast: {} entries in {} ms",
-            fast.len(),
-            t.elapsed().as_millis()
-        );
-
-        let t = std::time::Instant::now();
-        let full = read_entries(&p);
-        eprintln!(
-            "read_entries (stat each): {} entries in {} ms",
-            full.len(),
-            t.elapsed().as_millis()
-        );
-
-        // Distinct file types (what prewarm actually builds).
-        let mut types: HashSet<String> = HashSet::new();
-        for e in &fast {
-            if let Some(k) = icon_key(&e.path(&p)) {
-                types.insert(k);
-            }
-        }
-        eprintln!("distinct file types: {}", types.len());
-
-        ensure_base_icons();
-        // Separate iconForFile from TIFFRepresentation to see which is slow.
-        for e in fast.iter().filter(|e| !e.is_dir).take(3) {
-            let path = e.path(&p);
-            let ps = path.to_str().unwrap();
-            let ws = NSWorkspace::sharedWorkspace();
-            let ns = NSString::from_str(ps);
-            let t1 = std::time::Instant::now();
-            let img = ws.iconForFile(&ns);
-            let icon_ms = t1.elapsed().as_millis();
-            let t2 = std::time::Instant::now();
-            let _ = img.TIFFRepresentation();
-            let tiff_ms = t2.elapsed().as_millis();
-            eprintln!("{}: iconForFile {icon_ms} ms, TIFFRepresentation {tiff_ms} ms", e.name);
-        }
-
-        let t = std::time::Instant::now();
-        let mut total_tiff = 0u128;
-        let mut seen: HashSet<String> = HashSet::new();
-        for e in &fast {
-            if e.is_dir {
-                continue;
-            }
-            let path = e.path(&p);
-            if let Some(k) = icon_key(&path) {
-                if !seen.insert(k) {
-                    continue;
-                }
-                let t1 = std::time::Instant::now();
-                let _ = icon_tiff(&path);
-                total_tiff += t1.elapsed().as_millis();
-            }
-        }
-        eprintln!(
-            "all distinct icon TIFF fetches: {} types in {} ms (total wall {} ms)",
-            seen.len(),
-            total_tiff,
-            t.elapsed().as_millis()
-        );
-        return;
-    }
-
     let app = Application::new();
     // Folders handed to us by macOS (\`open .\` once Folio is the default
     // folder app, Open With, drops on the Dock icon). They can arrive before
@@ -585,18 +237,17 @@ fn open_external_paths(paths: Vec<PathBuf>, cx: &mut App) {
     cx.activate(true);
 }
 
-/// Cached [`is_default_folder_app`] for the Settings toggle (asking Launch
-/// Services on every repaint would be wasteful). Read once, then updated
-/// whenever the toggle changes it.
 static DEFAULT_FOLDER_APP: AtomicBool = AtomicBool::new(false);
 static DEFAULT_FOLDER_APP_INIT: std::sync::Once = std::sync::Once::new();
 
+/// Read the Launch Services default once for the Settings toggle. Toggling
+/// it updates the cached value.
 fn default_folder_app_cached() -> bool {
     DEFAULT_FOLDER_APP_INIT.call_once(|| DEFAULT_FOLDER_APP.store(is_default_folder_app(), Ordering::Relaxed));
     DEFAULT_FOLDER_APP.load(Ordering::Relaxed)
 }
 
-/// The content type macOS uses for folders, and the bundle ids that can own it.
+// The folder content type and the app bundle IDs that can handle it.
 const FOLDER_UTI: &str = "public.folder";
 const FOLIO_BUNDLE_ID: &str = "com.folio.app";
 const FINDER_BUNDLE_ID: &str = "com.apple.finder";

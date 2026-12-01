@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::{
     anchored, AnyElement, App, ClickEvent, ClipboardItem, Context, div, FontWeight, ImageSource,
-    img, MouseButton, point, prelude::*, px, rgb, rgba, ScrollHandle, Window,
+    img, MouseButton, point, prelude::*, px, rgb, ScrollHandle, Window,
 };
 
 use crate::i18n;
@@ -25,7 +25,7 @@ use crate::model::{
 use crate::prefs::prefs;
 use crate::templates::{discover_user_templates, ensure_user_templates_dir, NewFileKind};
 use crate::theme::{menu_style, theme};
-use crate::ui_widgets::modal_backdrop;
+use crate::ui_widgets::{bordered_modal_card, dialog_actions, dialog_button, dialog_cancel_button, modal_backdrop};
 use super::Folio;
 
 
@@ -529,7 +529,7 @@ impl Folio {
                 let label = i18n::fmt_paste_label(paste_n, true);
                 nodes.push(mi(label, move |this, _, cx| {
                     this.close_context_menu(cx);
-                    this.paste_into(pane, d.clone(), cx);
+                    this.paste_into_pane(pane, d.clone(), false, cx);
                 }));
             }
             push_menu_sep(&mut nodes);
@@ -691,7 +691,7 @@ impl Folio {
             nodes.push(mi(label, move |this, _, cx| {
                 this.close_context_menu(cx);
                 let dir = this.tab(pane).current_dir.clone();
-                this.paste_into(pane, dir, cx);
+                this.paste_into_pane(pane, dir, false, cx);
             }));
             push_menu_sep(&mut nodes);
         }
@@ -1260,34 +1260,14 @@ impl Folio {
             i18n::fmt_delete_confirm_title(permanent, paths.len())
         };
 
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000066))
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        modal_backdrop(
+            cx.listener(|this, _, _, cx| {
                 this.confirm_delete = None;
                 cx.notify();
-            }))
+            }),
+        )
             .child(
-                div()
-                    .w(px(360.0))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(t.surface))
-                    .border_1()
-                    .border_color(rgb(t.border_strong))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                bordered_modal_card(360.0).gap_4()
                     .child(div().text_color(rgb(t.text)).child(msg))
                     .child(
                         div()
@@ -1300,37 +1280,20 @@ impl Folio {
                             }),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
+                        dialog_actions()
                             .child(
-                                div()
-                                    .id("del-cancel")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_color(rgb(t.text))
-                                    .bg(rgb(t.hover))
-                                    .hover(|s| s.bg(rgb(t.selected)))
-                                    .child(i18n::s().cancel)
+                                dialog_cancel_button("del-cancel")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.confirm_delete = None;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("del-confirm")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
+                                dialog_button("del-confirm", if permanent { i18n::s().delete } else { i18n::s().move_to_trash })
                                     .cursor_pointer()
                                     .text_color(rgb(0xffffff))
                                     .bg(rgb(0xd9544f))
                                     .hover(|s| s.bg(rgb(0xc6433e)))
-                                    .child(if permanent { i18n::s().delete } else { i18n::s().move_to_trash })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.perform_delete(cx);
                                     })),

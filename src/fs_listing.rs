@@ -322,12 +322,6 @@ pub(crate) const FAST_LOAD_BUDGET: Duration = Duration::from_millis(12);
 /// stall the stat pass for minutes.
 const LISTING_CAP: usize = 500_000;
 
-/// Read a directory's entries with full metadata (one `stat` per entry), sorted
-/// directories-first then by natural name. This is the slow path; the UI shows
-/// `read_entries_fast` first and swaps this in from the background. The names
-/// come from one readdir; the stats then run in parallel on the rayon pool —
-/// they dominate on big folders, and on network mounts overlapping them hides
-/// the per-request round trip.
 /// Mirror of `Prefs::show_hidden` that the background listing threads read.
 pub(crate) static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -336,6 +330,7 @@ fn listed_name(name: &std::ffi::OsStr) -> bool {
     SHOW_HIDDEN.load(Ordering::Relaxed) || name.as_encoded_bytes().first() != Some(&b'.')
 }
 
+#[cfg(test)]
 pub(crate) fn read_entries(dir: &Path) -> Vec<Entry> {
     read_entries_result(dir).unwrap_or_default()
 }
@@ -423,6 +418,8 @@ pub(crate) fn recents_entries(items: &[(PathBuf, Option<SystemTime>)], with_meta
     }).collect()
 }
 
+/// Read a directory's entries with full metadata, sorted by the default sort.
+/// The names come from one readdir; the stats run in parallel to overlap I/O.
 pub(crate) fn read_entries_result(dir: &Path) -> std::io::Result<Vec<Entry>> {
     if crate::macos::is_finder_recents(dir) {
         return Ok(recents_entries(&crate::macos::query_finder_recents(dir)?, true));

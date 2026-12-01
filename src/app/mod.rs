@@ -316,11 +316,11 @@ impl Folio {
                     this.update = Some(UpdateStatus::Available(tag));
                     cx.notify();
                 }
-                UpdateCheck::Install(tag) => {
-                    if !matches!(this.update, Some(UpdateStatus::Downloading(_))) {
-                        this.update = Some(UpdateStatus::Available(tag));
-                        this.start_self_update(cx);
-                    }
+                UpdateCheck::Install(tag)
+                    if !matches!(this.update, Some(UpdateStatus::Downloading(_))) =>
+                {
+                    this.update = Some(UpdateStatus::Available(tag));
+                    this.start_self_update(cx);
                 }
                 _ => {}
             }
@@ -382,8 +382,8 @@ impl Folio {
                 last_volumes = volumes;
                 favorites = pins;
                 cloud = providers;
-                if granted || changed {
-                    if this.update(cx, |this, cx| {
+                if (granted || changed)
+                    && this.update(cx, |this, cx| {
                         if granted {
                             ensure_sidebar_icons();
                             this.fda_prompt = false;
@@ -393,9 +393,9 @@ impl Folio {
                         }
                         ensure_dynamic_sidebar_icons();
                         cx.notify();
-                    }).is_err() {
-                        break;
-                    }
+                    }).is_err()
+                {
+                    break;
                 }
             }
         })
@@ -1330,7 +1330,7 @@ impl Folio {
                     // Remember where the grab started and the ratio at that
                     // moment, so the drag continues from the current size rather
                     // than snapping the divider to the cursor.
-                    this.divider_drag = Some((f64::from(ev.position.x) as f32, this.split_ratio));
+                    this.divider_drag = Some((f32::from(ev.position.x), this.split_ratio));
                     cx.notify();
                 }),
             )
@@ -1538,8 +1538,8 @@ impl Render for Folio {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                let x = f64::from(ev.position.x) as f32;
-                let y = f64::from(ev.position.y) as f32;
+                let x = f32::from(ev.position.x);
+                let y = f32::from(ev.position.y);
                 this.update_resize(x, cx);
                 this.update_scroll_drag(y, cx);
                 this.update_hbar_drag(x, cx);

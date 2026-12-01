@@ -36,3 +36,4 @@ Format rules the website parser expects:
 - [ ] Richer plugin runtime - embedded Lua or WASM, evaluated as a follow-up to script actions
 - [ ] Localization
 - [ ] Maybe: a one-time Pro purchase - never a subscription
+- [ ] Built-in PTY terminal - real interactive shell (zsh/bash) with VT100/xterm rendering and directory sync

@@ -525,7 +525,7 @@ impl SrcStamp {
         use std::os::unix::fs::MetadataExt;
         SrcStamp {
             path: path.to_path_buf(),
-            dev: md.dev() as u64,
+            dev: md.dev(),
             ino: md.ino(),
             size: md.size(),
             mtime: (md.mtime(), md.mtime_nsec()),

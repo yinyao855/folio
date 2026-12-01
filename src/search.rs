@@ -92,12 +92,6 @@ fn dice(a: &str, b: &str) -> f32 {
     2.0 * inter as f32 / (ba.len() + bb.len()) as f32
 }
 
-/// Typo-tolerant match score of a partial name against a candidate name.
-/// Combines exact/prefix/substring/subsequence signals with Dice similarity.
-/// Score one directory entry against the in-directory find query. Returns
-/// `None` for non-matches so they're filtered out. Subsequence matches rank
-/// highest; close typos (Sørensen–Dice ≥ 0.5) still match so "dcouments"
-/// finds "Documents".
 // ----- filter query operators (kind: / ext: / size: / date: / content:) -----
 
 /// Broad file-type categories for `kind:` filters.
@@ -388,6 +382,8 @@ impl FilterQuery {
     }
 }
 
+/// Rank a directory entry for Find. Exact, prefix, and fuzzy matches rank
+/// ahead of typos accepted by Sørensen–Dice similarity. Nonmatches return `None`.
 pub(crate) fn find_score(q: &str, name: &str) -> Option<i32> {
     let ql = q.to_lowercase();
     let nl = name.to_lowercase();
@@ -1514,7 +1510,7 @@ pub(crate) fn palette_operator_search(
     if has_text {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
     } else {
-        scored.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        scored.sort_by_cached_key(|(_, name, ..)| name.to_lowercase());
     }
     scored.truncate(400);
 
@@ -1584,7 +1580,7 @@ pub(crate) fn search_filesystem(query: &str) -> Vec<SearchHit> {
     let _ = child.kill();
     let _ = child.wait();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|entry| Reverse(entry.0));
     scored.truncate(40);
     scored
         .into_iter()

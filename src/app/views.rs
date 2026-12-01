@@ -24,8 +24,9 @@ use crate::prefs::prefs;
 use crate::preview::lookup_preview;
 use crate::theme::{Theme, theme};
 use crate::ui_widgets::{
-    breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, entry_opacity, file_row,
-    group_header_row, header_cell, icon_cell, modal_backdrop, nav_arrow, restrict_scroll_axis,
+    breadcrumb_seg, breadcrumb_sep, col_scroll, column_row, dialog_actions, dialog_button,
+    entry_opacity, file_row, group_header_row, header_cell, icon_cell, modal_backdrop, modal_card,
+    nav_arrow, restrict_scroll_axis,
     static_scrollbar_thumb, tip,
 };
 use super::Folio;
@@ -63,30 +64,34 @@ impl Folio {
     pub(super) fn render_fda_prompt(&self, cx: &Context<Self>) -> impl IntoElement {
         let s = i18n::s();
         let t = theme();
-        let button = |id, label: &'static str| {
-            div().id(id).px_3().py_1().rounded_md().cursor_pointer().child(label)
-        };
+        let later = dialog_button("fda-later", s.fda_later)
+            .cursor_pointer()
+            .bg(rgb(t.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.fda_prompt = false;
+                cx.notify();
+            }));
+        let settings = dialog_button("fda-settings", s.fda_settings)
+            .cursor_pointer()
+            .bg(rgb(t.accent))
+            .text_color(rgb(0xffffff))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                crate::macos::open_full_disk_access_settings(cx);
+                this.fda_prompt = false;
+                cx.notify();
+            }));
+
         modal_backdrop(cx.listener(|this, _, _, cx| {
             this.fda_prompt = false;
             cx.notify();
-        })).child(
-            div().w(px(440.0)).max_w_full().p_5().rounded_lg().shadow_lg()
-                .bg(rgb(t.surface)).text_color(rgb(t.text)).flex().flex_col().gap_3()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        }))
+        .child(
+            modal_card(440.0)
+                .max_w_full()
+                .text_color(rgb(t.text))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(s.fda_title))
                 .child(div().text_color(rgb(t.text_muted)).child(s.fda_body))
-                .child(div().flex().justify_end().gap_2()
-                    .child(button("fda-later", s.fda_later).bg(rgb(t.hover))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.fda_prompt = false;
-                            cx.notify();
-                        })))
-                    .child(button("fda-settings", s.fda_settings).bg(rgb(t.accent)).text_color(rgb(0xffffff))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            crate::macos::open_full_disk_access_settings(cx);
-                            this.fda_prompt = false;
-                            cx.notify();
-                        })))),
+                .child(dialog_actions().child(later).child(settings)),
         )
     }
 
@@ -136,7 +141,7 @@ impl Folio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.begin_scroll_drag(pane, f64::from(ev.position.y) as f32);
+                    this.begin_scroll_drag(pane, f32::from(ev.position.y));
                     cx.notify();
                 }),
             );
@@ -187,10 +192,7 @@ impl Folio {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    let (x, y) = (
-                        f64::from(ev.position.x) as f32,
-                        f64::from(ev.position.y) as f32,
-                    );
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                     this.open_sidebar_menu(x, y, SidebarTarget::NavBar(pane), cx);
                     cx.stop_propagation();
                 }),
@@ -326,10 +328,7 @@ impl Folio {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            let (x, y) = (
-                                f64::from(ev.position.x) as f32,
-                                f64::from(ev.position.y) as f32,
-                            );
+                            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                             this.sort_menu = Some((pane, x, y));
                             cx.stop_propagation();
                             cx.notify();
@@ -625,10 +624,7 @@ impl Folio {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            let (x, y) = (
-                                f64::from(ev.position.x) as f32,
-                                f64::from(ev.position.y) as f32,
-                            );
+                            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                             this.open_sidebar_menu(x, y, SidebarTarget::Tab(pane, i), cx);
                             cx.stop_propagation();
                         }),
@@ -913,10 +909,7 @@ impl Folio {
                                             .on_mouse_down(
                                                 MouseButton::Right,
                                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                                    let (x, y) = (
-                                                        f64::from(ev.position.x) as f32,
-                                                        f64::from(ev.position.y) as f32,
-                                                    );
+                                                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                                                     this.open_context_menu(pane, x, y, None, cx);
                                                 }),
                                             )
@@ -943,8 +936,8 @@ impl Folio {
                                                     }
                                                     this.begin_marquee(
                                                         pane,
-                                                        f64::from(ev.position.x) as f32,
-                                                        f64::from(ev.position.y) as f32,
+                                                        f32::from(ev.position.x),
+                                                        f32::from(ev.position.y),
                                                         cx,
                                                     );
                                                 }),
@@ -996,10 +989,7 @@ impl Folio {
                                         }),
                                         // ".." → background (New Folder/File) menu.
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            let (x, y) = (
-                                                f64::from(ev.position.x) as f32,
-                                                f64::from(ev.position.y) as f32,
-                                            );
+                                            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                                             this.open_context_menu(pane, x, y, None, cx);
                                             cx.stop_propagation();
                                         }),
@@ -1100,10 +1090,7 @@ impl Folio {
                                         this.click_entry(pane, target.clone(), is_dir, ev, cx);
                                     }),
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        let (x, y) = (
-                                            f64::from(ev.position.x) as f32,
-                                            f64::from(ev.position.y) as f32,
-                                        );
+                                        let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                                         this.open_context_menu(
                                             pane,
                                             x,
@@ -1126,10 +1113,7 @@ impl Folio {
                                         // clicks select nothing). The marquee container
                                         // skips presses that armed a drag instead.
                                         if let Some(dp) = &drag_target {
-                                            let (x, y) = (
-                                                f64::from(ev.position.x) as f32,
-                                                f64::from(ev.position.y) as f32,
-                                            );
+                                            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                                             this.drag_candidate = Some((pane, dp.clone(), (x, y)));
                                         }
                                     }),

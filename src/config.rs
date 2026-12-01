@@ -58,6 +58,15 @@ pub(crate) fn config_file(name: &str) -> Option<PathBuf> {
     Some(config_dir()?.join(name))
 }
 
+fn write_config_file(name: &str, contents: impl AsRef<[u8]>) {
+    if let Some(file) = config_file(name) {
+        if let Some(parent) = file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(file, contents);
+    }
+}
+
 /// The directory to open on launch: the last-visited one if still valid,
 /// otherwise the home directory.
 pub(crate) fn load_last_dir() -> PathBuf {
@@ -73,12 +82,7 @@ pub(crate) fn load_last_dir() -> PathBuf {
 }
 
 pub(crate) fn save_last_dir(dir: &Path) {
-    if let Some(path) = config_file("last_dir.txt") {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&path, dir.to_string_lossy().as_bytes());
-    }
+    write_config_file("last_dir.txt", dir.to_string_lossy().as_bytes());
 }
 
 /// Read a newline-separated list of paths, keeping only ones that still exist.
@@ -119,12 +123,7 @@ pub(crate) fn read_string_list(name: &str) -> Vec<String> {
 }
 
 pub(crate) fn write_string_list(name: &str, items: &[String]) {
-    if let Some(file) = config_file(name) {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&file, items.join("\n"));
-    }
+    write_config_file(name, items.join("\n"));
 }
 
 /// Read a single-line config value (trimmed), or `None` if absent/empty.
@@ -141,12 +140,7 @@ pub(crate) fn config_string(name: &str) -> Option<String> {
 
 /// Write a single-line config value.
 pub(crate) fn write_config_string(name: &str, value: &str) {
-    if let Some(file) = config_file(name) {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&file, value.as_bytes());
-    }
+    write_config_file(name, value);
 }
 
 // --- Update check (GitHub "latest release" → dismissible banner) ---
@@ -423,47 +417,32 @@ pub(crate) fn load_groups() -> Vec<Group> {
 
 /// Persist sidebar groups to `groups.txt`.
 pub(crate) fn save_groups(groups: &[Group]) {
-    if let Some(file) = config_file("groups.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
+    let mut body = String::new();
+    for g in groups {
+        body.push('[');
+        body.push_str(&g.name);
+        body.push_str("]\n");
+        for p in &g.paths {
+            body.push_str(&p.to_string_lossy());
+            body.push('\n');
         }
-        let mut body = String::new();
-        for g in groups {
-            body.push('[');
-            body.push_str(&g.name);
-            body.push_str("]\n");
-            for p in &g.paths {
-                body.push_str(&p.to_string_lossy());
-                body.push('\n');
-            }
-        }
-        let _ = fs::write(&file, body);
     }
+    write_config_file("groups.txt", body);
 }
 
 pub(crate) fn write_path_list(name: &str, paths: &[PathBuf]) {
-    if let Some(file) = config_file(name) {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let _ = fs::write(&file, body.join("\n"));
-    }
+    let body: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    write_config_file(name, body.join("\n"));
 }
 
 /// Persist the active theme (all eleven colors as hex, one per line).
 pub(crate) fn save_theme(t: &Theme) {
-    if let Some(file) = config_file("theme.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let v = [
-            t.bg, t.sidebar, t.surface, t.hover, t.selected, t.border, t.border_strong, t.text,
-            t.text_muted, t.text_dim, t.accent,
-        ];
-        let body: String = v.iter().map(|c| format!("{c:06x}\n")).collect();
-        let _ = fs::write(&file, body);
-    }
+    let v = [
+        t.bg, t.sidebar, t.surface, t.hover, t.selected, t.border, t.border_strong, t.text,
+        t.text_muted, t.text_dim, t.accent,
+    ];
+    let body: String = v.iter().map(|c| format!("{c:06x}\n")).collect();
+    write_config_file("theme.txt", body);
 }
 
 /// Load the saved theme, falling back to the default if absent/corrupt.
@@ -496,16 +475,11 @@ pub(crate) fn load_theme() -> Theme {
 
 /// Persist the menu style.
 pub(crate) fn save_menu_style(m: &MenuStyle) {
-    if let Some(file) = config_file("menu.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body = format!(
-            "bg={:06x}\ntext={:06x}\nopacity={}\nfont_px={}\ncustom={}\n",
-            m.bg, m.text, m.opacity, m.font_px, m.custom
-        );
-        let _ = fs::write(&file, body);
-    }
+    let body = format!(
+        "bg={:06x}\ntext={:06x}\nopacity={}\nfont_px={}\ncustom={}\n",
+        m.bg, m.text, m.opacity, m.font_px, m.custom
+    );
+    write_config_file("menu.txt", body);
 }
 
 /// Load the saved menu style, falling back to defaults for missing fields.
@@ -550,55 +524,35 @@ pub(crate) fn load_menu_style() -> MenuStyle {
 
 /// Persist preferences as `key=value` lines.
 pub(crate) fn save_prefs(p: &Prefs) {
-    if let Some(file) = config_file("prefs.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\n",
-            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key()
-        );
-        let _ = fs::write(&file, body);
-    }
+    let body = format!(
+        "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\nfolders_first={}\nlanguage={}\n",
+        p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.double_click_folders, p.enter_opens, p.group_by_kind, p.folders_first, p.language.key()
+    );
+    write_config_file("prefs.txt", body);
 }
 
 /// Persist the keymap as `action=keystroke` lines (empty = unbound).
 pub(crate) fn save_keymap(k: &Keymap) {
-    if let Some(file) = config_file("keymap.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mut body = String::from(KEYMAP_VERSION_LINE);
-        body.push('\n');
-        body.extend(KeyAction::ALL.iter().map(|a| format!("{}={}\n", a.key(), k.get(*a).unwrap_or(""))));
-        let _ = fs::write(&file, body);
-    }
+    let mut body = String::from(KEYMAP_VERSION_LINE);
+    body.push('\n');
+    body.extend(KeyAction::ALL.iter().map(|a| format!("{}={}\n", a.key(), k.get(*a).unwrap_or(""))));
+    write_config_file("keymap.txt", body);
 }
 
 /// Persist the active icon-pack folder (empty = none).
 pub(crate) fn save_icon_pack(p: &Option<PathBuf>) {
-    if let Some(file) = config_file("icon_pack.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body = p.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let _ = fs::write(&file, body);
-    }
+    let body = p.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    write_config_file("icon_pack.txt", body);
 }
 
 /// Persist the app-icon background choice.
 pub(crate) fn save_icon_bg(bg: &IconBg) {
-    if let Some(file) = config_file("app_icon.txt") {
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body = match bg {
-            IconBg::Default => String::new(),
-            IconBg::Color(c) => format!("color={c:06x}"),
-            IconBg::Image(p) => format!("image={}", p.to_string_lossy()),
-        };
-        let _ = fs::write(&file, body);
-    }
+    let body = match bg {
+        IconBg::Default => String::new(),
+        IconBg::Color(c) => format!("color={c:06x}"),
+        IconBg::Image(p) => format!("image={}", p.to_string_lossy()),
+    };
+    write_config_file("app_icon.txt", body);
 }
 
 /// Load the saved app-icon background choice.

@@ -323,11 +323,6 @@ impl Folio {
         cx.notify();
     }
 
-    /// Read-only scroll indicator for the palette results list.
-    fn palette_scrollbar_thumb(&self) -> Option<AnyElement> {
-        static_scrollbar_thumb(&self.palette_scroll)
-    }
-
     fn activate_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.palette_items.get(self.selected) else {
             return;
@@ -1250,13 +1245,8 @@ impl Folio {
                     self.refresh_palette(cx);
                 }
             }
-            _ => {
-                if cmd {
-                    return; // ignore other Cmd-combos
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
     }
 
@@ -1578,7 +1568,7 @@ impl Folio {
                             .flex_col()
                             .children(rows),
                     )
-                    .children(self.palette_scrollbar_thumb()),
+                    .children(static_scrollbar_thumb(&self.palette_scroll)),
             )
             // Footer: what you can do with the selection.
             .child(
@@ -2010,13 +2000,8 @@ impl Folio {
                     cx.notify();
                 }
             }
-            _ => {
-                if cmd {
-                    return;
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
     }
 

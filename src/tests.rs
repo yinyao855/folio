@@ -2107,7 +2107,7 @@ fn finder_favorites_distinguishes_denied_directory_and_file() {
     fs::write(&file, b"invalid").unwrap();
     for path in [&file, &dir] {
         let original = fs::metadata(path).unwrap().permissions();
-        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
         let result = finder_favorites_in(&dir);
         fs::set_permissions(path, original).unwrap();
         assert!(matches!(result, Err(FinderFavoritesStatus::PermissionDenied)), "{}", path.display());

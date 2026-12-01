@@ -83,7 +83,7 @@ pub(crate) fn header_cell(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        this.begin_resize(pane, col, f64::from(ev.position.x) as f32);
+                        this.begin_resize(pane, col, f32::from(ev.position.x));
                         cx.notify();
                     }),
                 ),
@@ -135,6 +135,7 @@ pub(crate) fn push_nav(
             this.navigate_to(nav_target.clone(), cx);
         }),
         |_, _, _| {},
+        None,
     );
     let item = folder_drag_row(item, target, None, drag_label);
     items.push(item.into_any_element());
@@ -176,7 +177,7 @@ pub(crate) fn push_volume_nav(
         }))
         .into_any_element();
     let drag_label = label.clone();
-    let item = nav_item_with(
+    let item = nav_item(
         label,
         tooltip,
         sidebar_icon(&target.to_string_lossy(), 16.0),
@@ -187,7 +188,7 @@ pub(crate) fn push_volume_nav(
             this.navigate_to(nav_target.clone(), cx);
         }),
         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            let (x, y) = (f64::from(ev.position.x) as f32, f64::from(ev.position.y) as f32);
+            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
             this.open_sidebar_menu(x, y, SidebarTarget::Volume(right_target.clone()), cx);
             cx.stop_propagation();
         }),
@@ -237,10 +238,11 @@ pub(crate) fn push_bookmark_nav(
             }
         }),
         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            let (x, y) = (f64::from(ev.position.x) as f32, f64::from(ev.position.y) as f32);
+            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
             this.open_sidebar_menu(x, y, SidebarTarget::Bookmark(right_target.clone()), cx);
             cx.stop_propagation();
         }),
+        None,
     );
     // Drag a bookmark onto another to move it there.
     let drag_label = path_label(&target);
@@ -308,7 +310,7 @@ pub(crate) fn push_group_member(
             }
         }),
         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            let (x, y) = (f64::from(ev.position.x) as f32, f64::from(ev.position.y) as f32);
+            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
             this.open_sidebar_menu(
                 x,
                 y,
@@ -317,6 +319,7 @@ pub(crate) fn push_group_member(
             );
             cx.stop_propagation();
         }),
+        None,
     );
     let item = item.when(is_dir, |row| folder_drag_row(row, target, None, drag_label));
     items.push(item.into_any_element());
@@ -473,26 +476,52 @@ pub(crate) fn modal_backdrop(on_dismiss: impl Fn(&MouseDownEvent, &mut Window, &
         .on_mouse_down(MouseButton::Left, on_dismiss)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn nav_item(
-    label: String,
-    tooltip: String,
-    icon: AnyElement,
-    key: usize,
-    active: bool,
-    collapsed: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_right: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    nav_item_with(label, tooltip, icon, key, active, collapsed, on_click, on_right, None)
+pub(crate) fn modal_card(width: f32) -> gpui::Div {
+    div()
+        .w(px(width))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .rounded_lg()
+        .bg(rgb(theme().surface))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// [`nav_item`] with an optional element pinned to the row's right edge (the
-/// ⏏ button on volumes). It's dropped in the collapsed rail.
+pub(crate) fn bordered_modal_card(width: f32) -> gpui::Div {
+    modal_card(width).border_1().border_color(rgb(theme().border_strong))
+}
+
+pub(crate) fn dialog_actions() -> gpui::Div {
+    div().flex().justify_end().gap_2()
+}
+
+pub(crate) fn dialog_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div().id(id).px_3().py_1().rounded_md().child(label)
+}
+
+pub(crate) fn dialog_cancel_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    let t = theme();
+    dialog_button(id, i18n::s().cancel)
+        .cursor_pointer()
+        .text_color(rgb(t.text))
+        .bg(rgb(t.hover))
+        .hover(|style| style.bg(rgb(t.selected)))
+}
+
+pub(crate) fn dialog_primary_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    let t = theme();
+    dialog_button(id, label)
+        .cursor_pointer()
+        .text_color(rgb(0xffffff))
+        .bg(rgb(t.accent))
+        .hover(|style| style.bg(Theme::alpha(t.accent, 0xdd)))
+}
+
+/// Sidebar navigation row with optional trailing content in the expanded rail.
 #[allow(clippy::too_many_arguments)]
-fn nav_item_with(
+fn nav_item(
     label: String,
     tooltip: String,
     icon: AnyElement,
@@ -847,10 +876,7 @@ pub(crate) fn icon_cell(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                let (x, y) = (
-                    f64::from(ev.position.x) as f32,
-                    f64::from(ev.position.y) as f32,
-                );
+                let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                 this.drag_candidate = Some((pane, press_t.clone(), (x, y)));
                 cx.stop_propagation();
             }),
@@ -869,10 +895,7 @@ pub(crate) fn icon_cell(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                let (x, y) = (
-                    f64::from(ev.position.x) as f32,
-                    f64::from(ev.position.y) as f32,
-                );
+                let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                 this.open_context_menu(pane, x, y, Some((ctx_t.clone(), is_dir)), cx);
                 cx.stop_propagation();
             }),
@@ -938,10 +961,7 @@ pub(crate) fn column_row(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                let (x, y) = (
-                    f64::from(ev.position.x) as f32,
-                    f64::from(ev.position.y) as f32,
-                );
+                let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                 this.open_context_menu(pane, x, y, Some((ctx_t.clone(), is_dir)), cx);
                 cx.stop_propagation();
             }),
@@ -969,7 +989,7 @@ pub(crate) fn group_header_row(label: &str, count: usize, widths: ColumnWidths) 
 thread_local! {
     /// Render timestamps from the last second, for the FPS meter.
     static FRAME_TIMES: RefCell<std::collections::VecDeque<Instant>> =
-        RefCell::new(std::collections::VecDeque::new());
+        const { RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Record this render and return how many happened in the last second.

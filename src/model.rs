@@ -193,12 +193,11 @@ pub(crate) struct ScrollDrag {
     pub(crate) start_scrolled: f32,
 }
 
-/// Reserved cache keys for the shared generic folder and file icons.
+// Reserved cache keys for the shared generic folder and file icons.
 pub(crate) const FOLDER_KEY: &str = "\u{0}folder";
 pub(crate) const FILE_KEY: &str = "\u{0}file";
 
-/// What activating a command-palette item does.
-/// One entry in the palette's ⌘K actions panel.
+/// What activating an entry in the palette's ⌘K actions panel does.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum PaletteAction {
     /// Open the item (navigate into a dir / launch a file's default app).
@@ -912,13 +911,11 @@ pub(crate) struct ConflictEntry {
 }
 
 pub(crate) struct ConfirmDropMove {
-    pub(crate) pane: usize,
     pub(crate) dest_dir: PathBuf,
     pub(crate) srcs: Vec<PathBuf>,
 }
 
 pub(crate) struct ConflictDialog {
-    pub(crate) pane: usize,
     pub(crate) dest_dir: PathBuf,
     pub(crate) kind: TransferKind,
     pub(crate) clear_cut_on_start: bool,
@@ -1198,7 +1195,6 @@ pub(crate) fn step_menu_sel(nodes: &[MenuNode], cur: Option<usize>, delta: isize
     cur
 }
 
-/// Move a path to the macOS Trash (recoverable). Returns whether it succeeded.
 // ----- Get Info / batch rename models ---------------------------------------
 
 /// The open Get Info card.
@@ -1340,7 +1336,7 @@ pub(crate) fn group_digits(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

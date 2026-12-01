@@ -1005,13 +1005,8 @@ impl Folio {
                     cx.notify();
                 }
             }
-            _ => {
-                if cmd {
-                    return; // leave other Cmd-combos alone
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
     }
 }

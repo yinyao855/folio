@@ -15,7 +15,7 @@ use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, 
 use objc2_foundation::{NSData, NSString, NSURL};
 
 use crate::fs_ops::{is_image, is_pdf};
-use crate::macos::icon_element_sized;
+use crate::macos::{icon_element_sized, render_image_from_rgba};
 use crate::i18n;
 use crate::model::{format_date, format_size, kind_display_label};
 use crate::theme::{Theme, theme};
@@ -114,21 +114,11 @@ pub(crate) fn render_pdf_page(path: &Path, page: usize) -> Option<(Arc<RenderIma
     }
 
     let tiff = bmp.TIFFRepresentation()?;
-    if tiff.len() == 0 {
+    if tiff.is_empty() {
         return None;
     }
     let decoded = image::load_from_memory(&tiff.to_vec()).ok()?;
-    let rgba = decoded.to_rgba8();
-    let (dw, dh) = rgba.dimensions();
-    let mut raw = rgba.into_raw();
-    for px in raw.chunks_exact_mut(4) {
-        px.swap(0, 2); // RGBA → BGRA
-    }
-    let buffer = image::RgbaImage::from_raw(dw, dh, raw)?;
-    Some((
-        Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])),
-        count,
-    ))
+    Some((render_image_from_rgba(decoded.to_rgba8()), count))
 }
 
 pub(crate) fn lookup_info(path: &Path) -> Option<FileInfo> {
@@ -312,10 +302,9 @@ pub(crate) fn read_text_prefix(path: &Path) -> Option<(String, bool)> {
     let truncated = buf.len() > PREVIEW_TEXT_MAX;
     buf.truncate(PREVIEW_TEXT_MAX);
     let utf16 = |be: bool| {
-        let units: Vec<u16> = buf[2..]
-            .chunks_exact(2)
-            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
-            .collect();
+        let (pairs, _) = buf[2..].as_chunks::<2>();
+        let decode = if be { u16::from_be_bytes } else { u16::from_le_bytes };
+        let units: Vec<u16> = pairs.iter().copied().map(decode).collect();
         String::from_utf16_lossy(&units)
     };
     let text = match buf.as_slice() {
@@ -630,33 +619,6 @@ pub(crate) fn ql_thumbnail(path: &Path, max_px: f64) -> Option<Arc<RenderImage>>
 /// Rasterize a CGImage into premultiplied BGRA bytes (what gpui's
 /// `RenderImage` expects). Thread-safe: a private bitmap context, no AppKit.
 fn cgimage_bgra(img: *const std::ffi::c_void) -> Option<(Vec<u8>, u32, u32)> {
-    #[repr(C)]
-    struct Rect {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    }
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGImageGetWidth(img: *const std::ffi::c_void) -> usize;
-        fn CGImageGetHeight(img: *const std::ffi::c_void) -> usize;
-        fn CGColorSpaceCreateDeviceRGB() -> *mut std::ffi::c_void;
-        fn CGColorSpaceRelease(cs: *mut std::ffi::c_void);
-        fn CGBitmapContextCreate(
-            data: *mut std::ffi::c_void,
-            width: usize,
-            height: usize,
-            bits_per_component: usize,
-            bytes_per_row: usize,
-            space: *mut std::ffi::c_void,
-            bitmap_info: u32,
-        ) -> *mut std::ffi::c_void;
-        fn CGContextDrawImage(ctx: *mut std::ffi::c_void, rect: Rect, img: *const std::ffi::c_void);
-        fn CGContextRelease(ctx: *mut std::ffi::c_void);
-    }
-    // kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little = BGRA.
-    const BGRA: u32 = 2 | (2 << 12);
     if img.is_null() {
         return None;
     }
@@ -672,7 +634,7 @@ fn cgimage_bgra(img: *const std::ffi::c_void) -> Option<(Vec<u8>, u32, u32)> {
         if ctx.is_null() {
             return None;
         }
-        CGContextDrawImage(ctx, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, img);
+        CGContextDrawImage(ctx, CgRect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, img);
         CGContextRelease(ctx);
         Some((buf, w as u32, h as u32))
     }
@@ -732,6 +694,9 @@ pub(crate) struct PdfMeta {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGImageGetWidth(img: *const std::ffi::c_void) -> usize;
+    fn CGImageGetHeight(img: *const std::ffi::c_void) -> usize;
+    fn CGContextDrawImage(ctx: *mut std::ffi::c_void, rect: CgRect, img: *const std::ffi::c_void);
     fn CGPDFDocumentCreateWithURL(url: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn CGPDFDocumentRelease(doc: *mut std::ffi::c_void);
     fn CGPDFDocumentGetNumberOfPages(doc: *mut std::ffi::c_void) -> usize;
@@ -757,6 +722,9 @@ extern "C" {
     fn CGContextRotateCTM(ctx: *mut std::ffi::c_void, angle: f64);
     fn CGContextDrawPDFPage(ctx: *mut std::ffi::c_void, page: *mut std::ffi::c_void);
 }
+
+// kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little.
+const BGRA: u32 = 2 | (2 << 12);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -788,7 +756,7 @@ pub(crate) fn pdf_meta(path: &Path) -> Option<PdfMeta> {
     if doc.is_null() {
         return None;
     }
-    let out = unsafe {
+    unsafe {
         let count = CGPDFDocumentGetNumberOfPages(doc);
         let page = CGPDFDocumentGetPage(doc, 1);
         let meta = (!page.is_null() && count > 0).then(|| {
@@ -797,15 +765,13 @@ pub(crate) fn pdf_meta(path: &Path) -> Option<PdfMeta> {
         });
         CGPDFDocumentRelease(doc);
         meta
-    };
-    out
+    }
 }
 
 /// Render page `page` (0-based) `px_w` pixels wide on white, straight into
 /// BGRA — no AppKit, no TIFF round-trip, safe on a worker thread.
 pub(crate) fn render_pdf_page_cg(path: &Path, page: usize, px_w: u32) -> Option<Arc<RenderImage>> {
     const CROP_BOX: i32 = 1;
-    const BGRA: u32 = 2 | (2 << 12); // premultiplied-first, 32-bit little-endian
     let doc = cg_pdf_open(path);
     if doc.is_null() {
         return None;

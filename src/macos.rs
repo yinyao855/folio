@@ -264,7 +264,7 @@ pub(crate) fn discover_script_actions() -> Vec<ScriptAction> {
         let (name, types) = parse_script_header(&path, &fname);
         out.push(ScriptAction { name, path, types });
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_cached_key(|action| action.name.to_lowercase());
     out
 }
 
@@ -732,7 +732,7 @@ pub(crate) fn apps_for_file(path: &Path) -> Vec<(String, PathBuf, bool)> {
             break;
         }
     }
-    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out.sort_by_cached_key(|app| app.0.to_lowercase());
     out
 }
 
@@ -1438,7 +1438,7 @@ fn mounted_volumes() -> Vec<(String, PathBuf)> {
             out.push((name, p));
         }
     }
-    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out.sort_by_cached_key(|(name, _)| name.to_lowercase());
     out
 }
 
@@ -1556,7 +1556,7 @@ fn end_gpui_drag() {
 
 thread_local! {
     /// One shared dragging-source instance, reused for every drag.
-    static DRAG_SOURCE: RefCell<Option<objc2::rc::Retained<DragSource>>> = RefCell::new(None);
+    static DRAG_SOURCE: RefCell<Option<objc2::rc::Retained<DragSource>>> = const { RefCell::new(None) };
 }
 
 fn drag_source(mtm: objc2::MainThreadMarker) -> objc2::rc::Retained<DragSource> {
@@ -1738,7 +1738,7 @@ pub(crate) fn icon_tiff(path: &Path) -> Option<Vec<u8>> {
     NSGraphicsContext::restoreGraphicsState_class();
 
     let data: objc2::rc::Retained<NSData> = rep.TIFFRepresentation()?;
-    if data.len() == 0 {
+    if data.is_empty() {
         return None;
     }
     Some(data.to_vec())
@@ -1751,15 +1751,15 @@ pub(crate) fn decode_icon(tiff: &[u8]) -> Option<Arc<RenderImage>> {
     // 128px stays crisp in the Icons/Gallery views; the GPU downscales cleanly
     // to 16px in list view. One cached icon per file type.
     let decoded = decoded.resize_exact(128, 128, image::imageops::FilterType::Lanczos3);
-    let rgba = decoded.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut raw = rgba.into_raw();
-    // RenderImage expects BGRA; the decoded buffer is RGBA, so swap R and B.
-    for px in raw.chunks_exact_mut(4) {
-        px.swap(0, 2);
+    Some(render_image_from_rgba(decoded.to_rgba8()))
+}
+
+/// Swap red and blue in place for GPUI's BGRA image format.
+pub(crate) fn render_image_from_rgba(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
     }
-    let buffer = image::RgbaImage::from_raw(w, h, raw)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
 /// Build a file's icon synchronously (AppKit fetch + decode). Used only at

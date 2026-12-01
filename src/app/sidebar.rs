@@ -25,9 +25,10 @@ use crate::sftp::{
     apply_sftp_servers, CredField, keychain_delete_password, keychain_set_password,
     parse_sftp_url, ServerForm, ServerMode, sftp_servers, SftpServer,
 };
-use crate::theme::{menu_style, Theme, theme};
+use crate::theme::{menu_style, theme};
 use crate::ui_widgets::{
-    ctx_disabled, ctx_item, ctx_separator, empty_hint, push_bookmark_nav, push_divider,
+    bordered_modal_card, ctx_disabled, ctx_item, ctx_separator, dialog_actions, dialog_cancel_button,
+    dialog_primary_button, empty_hint, modal_backdrop, push_bookmark_nav, push_divider,
     push_group_member, push_nav, push_volume_nav, tip,
 };
 use super::Folio;
@@ -44,6 +45,13 @@ fn sidebar_access_row(id: &'static str, label: &'static str, help: &'static str,
         .into_any_element()
 }
 
+fn new_server_form(use_system: bool) -> ServerForm {
+    ServerForm {
+        mode: if use_system { ServerMode::Quick } else { ServerMode::Credentials },
+        ..ServerForm::default()
+    }
+}
+
 impl Folio {
 
     // ----- Connect to Server -----
@@ -51,16 +59,11 @@ impl Folio {
     fn open_server_dialog(&mut self, cx: &mut Context<Self>) {
         // First run: ask how to authenticate over SSH (a permission-style
         // prompt), then open the connect dialog. Afterwards, go straight in.
-        if !prefs().ssh_configured {
+        let prefs = prefs();
+        if !prefs.ssh_configured {
             self.ssh_ask = true;
         } else {
-            let mut form = ServerForm::default();
-            form.mode = if prefs().ssh_use_system {
-                ServerMode::Quick
-            } else {
-                ServerMode::Credentials
-            };
-            self.server_dialog = Some(form);
+            self.server_dialog = Some(new_server_form(prefs.ssh_use_system));
         }
         cx.notify();
     }
@@ -73,13 +76,7 @@ impl Folio {
         np.ssh_configured = true;
         apply_prefs(np, cx);
         self.ssh_ask = false;
-        let mut form = ServerForm::default();
-        form.mode = if use_system {
-            ServerMode::Quick
-        } else {
-            ServerMode::Credentials
-        };
-        self.server_dialog = Some(form);
+        self.server_dialog = Some(new_server_form(use_system));
         cx.notify();
     }
 
@@ -395,37 +392,14 @@ impl Folio {
                 .into_any_element(),
         };
 
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000066))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.server_dialog = None;
-                    cx.notify();
-                }),
-            )
+        modal_backdrop(
+            cx.listener(|this, _, _, cx| {
+                this.server_dialog = None;
+                cx.notify();
+            }),
+        )
             .child(
-                div()
-                    .w(px(440.0))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(t.surface))
-                    .border_1()
-                    .border_color(rgb(t.border_strong))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                bordered_modal_card(440.0)
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -471,37 +445,16 @@ impl Folio {
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
+                        dialog_actions()
                             .child(
-                                div()
-                                    .id("srv-cancel")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_color(rgb(t.text))
-                                    .bg(rgb(t.hover))
-                                    .hover(|s| s.bg(rgb(t.selected)))
-                                    .child(i18n::s().cancel)
+                                dialog_cancel_button("srv-cancel")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.server_dialog = None;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("srv-connect")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_color(rgb(0xffffff))
-                                    .bg(rgb(t.accent))
-                                    .hover(|s| s.bg(Theme::alpha(t.accent, 0xdd)))
-                                    .child(i18n::s().connect)
+                                dialog_primary_button("srv-connect", i18n::s().connect)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.submit_server_dialog(cx);
                                     })),
@@ -533,37 +486,14 @@ impl Folio {
                         this.choose_ssh_mode(use_system, cx);
                     }))
             };
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000066))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.ssh_ask = false;
-                    cx.notify();
-                }),
-            )
+        modal_backdrop(
+            cx.listener(|this, _, _, cx| {
+                this.ssh_ask = false;
+                cx.notify();
+            }),
+        )
             .child(
-                div()
-                    .w(px(460.0))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(t.surface))
-                    .border_1()
-                    .border_color(rgb(t.border_strong))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                bordered_modal_card(460.0)
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -595,36 +525,16 @@ impl Folio {
         let t = theme();
         let name = self.group_dialog.clone().unwrap_or_default();
         let placeholder = name.is_empty();
-        let shown = if placeholder { i18n::s().group_name.to_string() } else { name.clone() };
+        let shown = if placeholder { i18n::s().group_name.to_string() } else { name };
 
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000066))
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        modal_backdrop(
+            cx.listener(|this, _, _, cx| {
                 this.group_dialog = None;
                 cx.notify();
-            }))
+            }),
+        )
             .child(
-                div()
-                    .w(px(360.0))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(t.surface))
-                    .border_1()
-                    .border_color(rgb(t.border_strong))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                bordered_modal_card(360.0)
                     .child(div().text_color(rgb(t.text)).child(i18n::s().new_group))
                     .child(
                         div()
@@ -640,37 +550,16 @@ impl Folio {
                             .child(shown),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
+                        dialog_actions()
                             .child(
-                                div()
-                                    .id("grp-cancel")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_color(rgb(t.text))
-                                    .bg(rgb(t.hover))
-                                    .hover(|s| s.bg(rgb(t.selected)))
-                                    .child(i18n::s().cancel)
+                                dialog_cancel_button("grp-cancel")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.group_dialog = None;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("grp-create")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_color(rgb(0xffffff))
-                                    .bg(rgb(t.accent))
-                                    .hover(|s| s.bg(Theme::alpha(t.accent, 0xdd)))
-                                    .child(i18n::s().create)
+                                dialog_primary_button("grp-create", i18n::s().create)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if let Some(name) = this.group_dialog.clone() {
                                             this.create_group(&name, cx);
@@ -920,7 +809,10 @@ impl Folio {
     /// Run the current terminal input against the active pane's directory.
     fn run_term_command(&mut self, cx: &mut Context<Self>) {
         let pane = self.active_pane;
-        let cwd = self.tab(pane).current_dir.clone();
+        let Some(tab) = self.tab_opt(pane) else {
+            return;
+        };
+        let cwd = tab.current_dir.clone();
         let cmd = self.term_input.trim().to_string();
         self.term_input.clear();
         if cmd.is_empty() {
@@ -973,27 +865,29 @@ impl Folio {
     /// Tab-completion for the terminal input: completes the last token against
     /// directory entries (and built-in commands for the first token).
     fn term_autocomplete(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.tab(self.active_pane).current_dir.clone();
-        let input = self.term_input.clone();
-        let (prefix, last) = match input.rfind(' ') {
-            Some(i) => (input[..=i].to_string(), input[i + 1..].to_string()),
-            None => (String::new(), input.clone()),
+        let Some(tab) = self.active_tab_opt() else {
+            return;
         };
+        let input = self.term_input.as_str();
+        let (prefix, last) = input.split_at(input.rfind(' ').map_or(0, |i| i + 1));
         let is_command = prefix.is_empty();
 
         // Split the last token into a base directory and a partial name.
-        let (base, partial) = match last.rfind('/') {
-            Some(i) => (resolve_dir(&cwd, &last[..=i]), last[i + 1..].to_string()),
-            None => (cwd.clone(), last.clone()),
+        let (base_str, partial) = last.split_at(last.rfind('/').map_or(0, |i| i + 1));
+        let base = if base_str.is_empty() {
+            tab.current_dir.clone()
+        } else {
+            resolve_dir(&tab.current_dir, base_str)
         };
 
+        let partial_lower = partial.to_lowercase();
         let mut cands: Vec<(String, bool)> = list_dir_names(&base)
             .into_iter()
-            .filter(|(n, _)| n.to_lowercase().starts_with(&partial.to_lowercase()))
+            .filter(|(n, _)| n.to_lowercase().starts_with(&partial_lower))
             .collect();
-        if is_command && last.rfind('/').is_none() {
+        if is_command && base_str.is_empty() {
             for c in ["cd", "ls", "clear", "mkdir", "rm", "cp", "mv", "open", "cat", "grep", "git"] {
-                if c.starts_with(&partial) {
+                if c.starts_with(partial) {
                     cands.push((c.to_string(), false));
                 }
             }
@@ -1004,10 +898,6 @@ impl Folio {
 
         // Complete to the longest common prefix of the candidates.
         let common = longest_common_prefix(cands.iter().map(|(n, _)| n.as_str()));
-        let base_str = match last.rfind('/') {
-            Some(i) => last[..=i].to_string(),
-            None => String::new(),
-        };
         if cands.len() == 1 {
             let (name, is_dir) = &cands[0];
             let suffix = if *is_dir { "/" } else { "" };
@@ -1017,7 +907,7 @@ impl Folio {
                 self.term_input = format!("{prefix}{base_str}{common}");
             }
             // Show the options.
-            let names: Vec<String> = cands.iter().map(|(n, _)| n.clone()).take(40).collect();
+            let names: Vec<&str> = cands.iter().take(40).map(|(n, _)| n.as_str()).collect();
             self.term_push(names.join("    "));
         }
         cx.notify();
@@ -1044,20 +934,18 @@ impl Folio {
                     cx.notify();
                 }
             }
-            _ => {
-                if cmd {
-                    return;
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
     }
 
     /// The bottom terminal-mode bar: scrollback + a prompt input line.
     pub(super) fn render_terminal_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = theme();
-        let cwd = path_label(&self.active_tab().current_dir);
+        let cwd = self.active_tab_opt().map_or_else(
+            || path_label(&home_dir()),
+            |tab| path_label(&tab.current_dir),
+        );
         let focused = self.term_focused;
 
         let mut bar = div()
@@ -1296,13 +1184,8 @@ impl Folio {
                     cx.notify();
                 }
             }
-            _ => {
-                if cmd {
-                    return;
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
     }
 
@@ -1747,8 +1630,8 @@ impl Folio {
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         let (x, y) = (
-                                            f64::from(ev.position.x) as f32,
-                                            f64::from(ev.position.y) as f32,
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
                                         );
                                         this.open_sidebar_menu(
                                             x,
@@ -1858,8 +1741,8 @@ impl Folio {
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 let (x, y) = (
-                                    f64::from(ev.position.x) as f32,
-                                    f64::from(ev.position.y) as f32,
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
                                 );
                                 this.open_sidebar_menu(x, y, SidebarTarget::Sftp(s2.clone()), cx);
                                 cx.stop_propagation();
@@ -1920,8 +1803,8 @@ impl Folio {
                     MouseButton::Right,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                         let (x, y) = (
-                            f64::from(ev.position.x) as f32,
-                            f64::from(ev.position.y) as f32,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
                         );
                         this.open_sidebar_menu(x, y, SidebarTarget::Empty, cx);
                     }),

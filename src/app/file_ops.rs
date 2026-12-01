@@ -42,7 +42,9 @@ use crate::templates::{
     custom_filename_error, NewFileKind,
 };
 use crate::theme::theme;
-use crate::ui_widgets::modal_backdrop;
+use crate::ui_widgets::{
+    bordered_modal_card, dialog_actions, dialog_button, dialog_cancel_button, modal_backdrop, modal_card,
+};
 use super::Folio;
 
 #[derive(Default)]
@@ -310,25 +312,11 @@ impl Folio {
             .border_color(rgb(if error.is_some() { RENAME_ERR_COLOR } else { t.accent }))
             .text_color(rgb(if name.is_empty() { t.text_dim } else { t.text }))
             .child(div().truncate().child(shown));
-        let cancel = div()
-            .id("new-file-cancel")
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(rgb(t.text))
-            .bg(rgb(t.hover))
-            .hover(|style| style.bg(rgb(t.selected)))
-            .child(s.cancel)
+        let cancel = dialog_cancel_button("new-file-cancel")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_new_file_dialog(cx)));
-        let create = div()
-            .id("new-file-create")
-            .px_3()
-            .py_1()
-            .rounded_md()
+        let create = dialog_button("new-file-create", s.create)
             .text_color(rgb(if can_create { 0xffffff } else { t.text_dim }))
             .bg(rgb(if can_create { t.accent } else { t.hover }))
-            .child(s.create)
             .when(can_create, |button| {
                 button.cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.submit_new_file_dialog(window, cx);
@@ -336,25 +324,13 @@ impl Folio {
             });
 
         modal_backdrop(cx.listener(|this, _, _, cx| this.close_new_file_dialog(cx))).child(
-            div()
-                .w(px(380.0))
-                .max_w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_5()
-                .rounded_lg()
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_color(rgb(t.border_strong))
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+            bordered_modal_card(380.0).max_w_full()
                 .child(div().text_color(rgb(t.text)).child(s.new_custom_file_title))
                 .child(input)
                 .when_some(error, |card, message| {
                     card.child(div().text_color(rgb(RENAME_ERR_COLOR)).child(message))
                 })
-                .child(div().flex().justify_end().gap_2().child(cancel).child(create)),
+                .child(dialog_actions().child(cancel).child(create)),
         )
     }
 
@@ -533,19 +509,6 @@ impl Folio {
     ) {
         let items = pairs.into_iter().map(|(src, dest)| TransferItem { src, dest, policy }).collect();
         self.start_transfer_job(items, kind, label, record, None, cx);
-    }
-
-    fn start_transfer_plan(
-        &mut self,
-        _pane: usize,
-        dest_dir: PathBuf,
-        items: Vec<TransferItem>,
-        kind: TransferKind,
-        label: String,
-        record: Record,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_transfer_job(items, kind, label, record, Some(dest_dir), cx);
     }
 
     fn start_transfer_job(
@@ -797,13 +760,8 @@ impl Folio {
                     br.field_mut().push_str(t.lines().next().unwrap_or(""));
                 }
             }
-            _ => {
-                if cmd {
-                    return;
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
         cx.notify();
     }
@@ -1264,7 +1222,7 @@ impl Folio {
         } else if !is_finder_recents(&dest_dir) {
             let srcs = filter_drop_move_sources(&dest_dir, srcs);
             if !srcs.is_empty() {
-                self.confirm_drop_move = Some(ConfirmDropMove { pane, dest_dir, srcs });
+                self.confirm_drop_move = Some(ConfirmDropMove { dest_dir, srcs });
                 cx.notify();
             }
         }
@@ -1272,7 +1230,7 @@ impl Folio {
 
     pub(super) fn confirm_drop_move_proceed(&mut self, cx: &mut Context<Self>) {
         if let Some(drop) = self.confirm_drop_move.take() {
-            self.plan_transfer(drop.pane, drop.dest_dir, drop.srcs, TransferKind::Move, false, cx);
+            self.plan_transfer(drop.dest_dir, drop.srcs, TransferKind::Move, false, cx);
             cx.notify();
         }
     }
@@ -1281,21 +1239,35 @@ impl Folio {
         let drop = self.confirm_drop_move.as_ref().expect("only when open");
         let s = i18n::s();
         let t = theme();
-        let button = |id, label: &'static str| div().id(id).px_3().py_1().rounded_md().cursor_pointer().child(label);
-        modal_backdrop(cx.listener(|this, _, _, cx| { this.confirm_drop_move = None; cx.notify(); }))
-            .child(div().w(px(440.0)).max_w_full().p_5().rounded_lg().shadow_lg()
-                .bg(rgb(t.surface)).text_color(rgb(t.text)).flex().flex_col().gap_3()
-                .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+        let cancel = dialog_button("drop-cancel", s.cancel_move)
+            .cursor_pointer()
+            .bg(rgb(t.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.confirm_drop_move = None;
+                cx.notify();
+            }));
+        let confirm = dialog_button("drop-confirm", s.confirm_move)
+            .cursor_pointer()
+            .bg(rgb(t.selected))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_drop_move_proceed(cx)));
+
+        modal_backdrop(cx.listener(|this, _, _, cx| {
+            this.confirm_drop_move = None;
+            cx.notify();
+        }))
+        .child(
+            modal_card(440.0)
+                .max_w_full()
+                .text_color(rgb(t.text))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(s.confirm_drop_title))
-                .child(div().id("drop-sources").max_h(px(180.0)).overflow_y_scroll()
-                    .children(drop.srcs.iter().map(|p| div().child(path_label(p)))))
+                .child(
+                    div().id("drop-sources").max_h(px(180.0)).overflow_y_scroll()
+                        .children(drop.srcs.iter().map(|p| div().child(path_label(p)))),
+                )
                 .child(div().text_xs().text_color(rgb(t.text_muted)).child(s.move_destination))
                 .child(drop.dest_dir.display().to_string())
-                .child(div().flex().justify_end().gap_2()
-                    .child(button("drop-cancel", s.cancel_move).bg(rgb(t.hover))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.confirm_drop_move = None; cx.notify(); })))
-                    .child(button("drop-confirm", s.confirm_move).bg(rgb(t.selected))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_drop_move_proceed(cx)))) ))
+                .child(dialog_actions().child(cancel).child(confirm)),
+        )
     }
 
     // ----- inline rename -----
@@ -1586,13 +1558,8 @@ impl Folio {
                 }
                 cx.notify();
             }
-            _ => {
-                if cmd {
-                    return;
-                }
-                // Characters arrive via the text input handler (so macOS
-                // can compose dead keys / IME input); nothing to do here.
-            }
+            // Characters arrive via the text input handler for dead keys and IME.
+            _ => {}
         }
     }
 
@@ -2136,10 +2103,6 @@ impl Folio {
         }
     }
 
-    pub(super) fn paste_into(&mut self, pane: usize, dir: PathBuf, cx: &mut Context<Self>) {
-        self.paste_into_pane(pane, dir, false, cx);
-    }
-
     pub(super) fn paste_into_pane(&mut self, pane: usize, dest_dir: PathBuf, force_move: bool, cx: &mut Context<Self>) {
         if self.tab(pane).remote.is_some() || is_finder_recents(&dest_dir) || !dest_dir.is_dir() {
             return;
@@ -2160,10 +2123,10 @@ impl Folio {
             return;
         }
         let kind = if force_move || clear_cut_on_start { TransferKind::Move } else { TransferKind::Copy };
-        self.plan_transfer(pane, dest_dir, srcs, kind, clear_cut_on_start, cx);
+        self.plan_transfer(dest_dir, srcs, kind, clear_cut_on_start, cx);
     }
 
-    fn plan_transfer(&mut self, pane: usize, dest_dir: PathBuf, srcs: Vec<PathBuf>, kind: TransferKind,
+    fn plan_transfer(&mut self, dest_dir: PathBuf, srcs: Vec<PathBuf>, kind: TransferKind,
                      clear_cut_on_start: bool, cx: &mut Context<Self>) {
         if is_finder_recents(&dest_dir) { return; }
         let PastePlan { ready, conflicts, skipped_same_dir } = plan_paste_items(&srcs, &dest_dir, kind);
@@ -2181,10 +2144,10 @@ impl Folio {
                 self.clear_cut_clipboard(cx);
             }
             let label = i18n::fmt_transfer_label(kind == TransferKind::Move, ready.len(), &path_label(&dest_dir));
-            self.start_transfer_plan(pane, dest_dir, ready, kind, label, Record::Fresh, cx);
+            self.start_transfer_job(ready, kind, label, Record::Fresh, Some(dest_dir), cx);
         } else {
             self.conflict_dialog = Some(ConflictDialog {
-                pane, dest_dir, kind, clear_cut_on_start, ready, conflicts, index: 0, apply_all: false,
+                dest_dir, kind, clear_cut_on_start, ready, conflicts, index: 0, apply_all: false,
             });
             cx.notify();
         }
@@ -2211,7 +2174,9 @@ impl Folio {
                 let label = i18n::fmt_transfer_label(
                     dialog.kind == TransferKind::Move, dialog.ready.len(), &path_label(&dialog.dest_dir),
                 );
-                self.start_transfer_plan(dialog.pane, dialog.dest_dir, dialog.ready, dialog.kind, label, Record::Fresh, cx);
+                self.start_transfer_job(
+                    dialog.ready, dialog.kind, label, Record::Fresh, Some(dialog.dest_dir), cx,
+                );
             }
         }
         cx.notify();
@@ -2236,9 +2201,8 @@ impl Folio {
                 .child(div().child(s.modified).child(" · ").child(format_date(modified)))
         };
         let button = |id, label, choice| {
-            div().id(id).px_3().py_1().rounded_md().cursor_pointer()
+            dialog_button(id, label).cursor_pointer()
                 .bg(rgb(t.hover)).hover(|s| s.bg(rgb(t.selected)))
-                .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(choice) = choice {
                         this.resolve_conflict(choice, cx);
@@ -2250,11 +2214,7 @@ impl Folio {
 
         modal_backdrop(cx.listener(|this, _, _, cx| this.cancel_conflict_dialog(cx)))
             .child(
-                div()
-                    .w(px(480.0)).max_w_full().flex().flex_col().gap_4().p_5()
-                    .rounded_lg().bg(rgb(t.surface)).border_1().border_color(rgb(t.border_strong)).shadow_lg()
-                    .text_color(rgb(t.text))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
+                bordered_modal_card(480.0).max_w_full().gap_4().text_color(rgb(t.text))
                     .child(div().flex().justify_between().items_center()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(s.conflict_title))
                         .child(div().text_xs().text_color(rgb(t.text_muted))
@@ -2276,7 +2236,7 @@ impl Folio {
                                 }
                             })),
                     ))
-                    .child(div().flex().justify_end().flex_wrap().gap_2().text_sm()
+                    .child(dialog_actions().flex_wrap().text_sm()
                         .child(button("paste-cancel", s.cancel, None))
                         .child(button("paste-skip", s.conflict_skip, Some(ConflictPolicy::Skip)))
                         .child(button("paste-keep", s.conflict_keep_both, Some(ConflictPolicy::KeepBoth)))

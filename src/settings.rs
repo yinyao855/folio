@@ -1154,7 +1154,7 @@ impl Settings {
             clashing += usize::from(conflict);
             let note = conflict.then(|| {
                 let mut names: Vec<String> = others.iter().map(|o| o.label().to_string()).collect();
-                names.extend(fixed.map(|f| i18n::fmt_builtin_shortcut(f)));
+                names.extend(fixed.map(i18n::fmt_builtin_shortcut));
                 i18n::fmt_shortcut_conflict(&names)
             });
             // The binding chip: shows the keystroke, "Unbound", or a recording hint.
@@ -1628,8 +1628,6 @@ impl Settings {
         ]
     }
 
-    /// A grid of color swatches; clicking one sets a single theme field via
-    /// `set`. `tag` keeps element ids unique across rows that share colors.
     fn color_row(
         &self,
         tag: &'static str,
@@ -1637,34 +1635,19 @@ impl Settings {
         set: fn(&mut Theme, u32),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let t = theme();
-        let mut swatches: Vec<AnyElement> = Vec::new();
-        for c in palette_colors() {
-            let selected = c == current;
-            swatches.push(
-                div()
-                    .id((tag, c as usize))
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(c))
-                    .border_2()
-                    .border_color(if selected { rgb(t.accent) } else { rgb(t.border) })
-                    .hover(|s| s.border_color(rgb(t.accent)))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        let mut nt = theme();
-                        set(&mut nt, c);
-                        apply_theme(nt, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        div().flex().flex_wrap().gap_1().children(swatches)
+        Self::color_swatches(
+            tag,
+            Some(current),
+            move |color, cx| {
+                let mut next = theme();
+                set(&mut next, color);
+                apply_theme(next, cx);
+                cx.notify();
+            },
+            cx,
+        )
     }
 
-    /// Like [`color_row`] but sets a field on the menu style.
     fn menu_color_row(
         &self,
         tag: &'static str,
@@ -1672,31 +1655,41 @@ impl Settings {
         set: fn(&mut MenuStyle, u32),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        Self::color_swatches(
+            tag,
+            Some(current),
+            move |color, cx| {
+                let mut next = menu_style();
+                set(&mut next, color);
+                next.custom = true;
+                apply_menu_style(next, cx);
+                cx.notify();
+            },
+            cx,
+        )
+    }
+
+    /// `tag` keeps the element IDs unique when swatch rows share colors.
+    fn color_swatches(
+        tag: &'static str,
+        current: Option<u32>,
+        on_select: impl Fn(u32, &mut Context<Self>) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let t = theme();
-        let mut swatches: Vec<AnyElement> = Vec::new();
-        for c in palette_colors() {
-            let selected = c == current;
-            swatches.push(
-                div()
-                    .id((tag, c as usize))
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(c))
-                    .border_2()
-                    .border_color(if selected { rgb(t.accent) } else { rgb(t.border) })
-                    .hover(|s| s.border_color(rgb(t.accent)))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        let mut nm = menu_style();
-                        set(&mut nm, c);
-                        nm.custom = true;
-                        apply_menu_style(nm, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
+        let swatches = palette_colors().into_iter().map(|color| {
+            div()
+                .id((tag, color as usize))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(color))
+                .border_2()
+                .border_color(rgb(if current == Some(color) { t.accent } else { t.border }))
+                .hover(|s| s.border_color(rgb(t.accent)))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| on_select(color, cx)))
+        });
         div().flex().flex_wrap().gap_1().children(swatches)
     }
 
@@ -1746,32 +1739,16 @@ impl Settings {
 
     /// Color swatches that set the app-icon background color.
     fn icon_color_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
-        let cur = match icon_bg() {
+        let current = match icon_bg() {
             IconBg::Color(c) => Some(c),
             _ => None,
         };
-        let mut swatches: Vec<AnyElement> = Vec::new();
-        for c in palette_colors() {
-            let selected = cur == Some(c);
-            swatches.push(
-                div()
-                    .id(("iconbg", c as usize))
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(c))
-                    .border_2()
-                    .border_color(if selected { rgb(t.accent) } else { rgb(t.border) })
-                    .hover(|s| s.border_color(rgb(t.accent)))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        apply_icon_bg(IconBg::Color(c), cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        div().flex().flex_wrap().gap_1().children(swatches)
+        Self::color_swatches(
+            "iconbg",
+            current,
+            |color, cx| apply_icon_bg(IconBg::Color(color), cx),
+            cx,
+        )
     }
 
     /// A small "current value + editable hex" control for a theme color.
